@@ -32,7 +32,7 @@ module direct_mapped_cache #(
 
     (* ram_style = "block" *) logic [31:0]      data_array [0:LINES-1];
     (* ram_style = "block" *) logic [TAG_W-1:0] tag_array  [0:LINES-1];
-    logic                                       valid_array[0:LINES-1];
+    logic [LINES-1:0]                           valid_array;
 
     typedef enum logic [2:0] {IDLE, LOOKUP, MISS_SEND, MISS_WAIT, STORE_SEND, STORE_WAIT} state_t;
     state_t state;
@@ -55,7 +55,7 @@ module direct_mapped_cache #(
     logic               tag_wr_en;
     logic [3:0]         data_wr_be;
     logic [31:0]        data_wr_data;
-    integer i, k;
+    integer k;
 
     assign req_index     = req_addr[INDEX_W+1:2];
     assign hit           = valid_array[index_q] && (tag_rdata_q == tag_q);
@@ -113,8 +113,7 @@ module direct_mapped_cache #(
             wstrb_q <= 4'b0;
             index_q <= '0;
             tag_q <= '0;
-            for (i = 0; i < LINES; i = i + 1)
-                valid_array[i] <= 1'b0;
+            valid_array <= {LINES{1'b0}};
         end else begin
             resp_valid_q <= 1'b0;
             resp_err_q <= 1'b0;
@@ -200,8 +199,7 @@ module direct_mapped_cache #(
                 default: state <= IDLE;
             endcase
             if (invalidate) begin
-                for (i = 0; i < LINES; i = i + 1)
-                    valid_array[i] <= 1'b0;
+                valid_array <= {LINES{1'b0}};
             end
         end
     end
