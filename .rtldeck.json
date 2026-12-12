@@ -2,7 +2,6 @@
   "version": 1,
   "name": "BIRTHDAY-CORE",
   "files": [
-    "birthday_core.sv",
     "rtl/birthday_core.sv",
     "rtl/birthday_soc.sv",
     "rtl/direct_mapped_cache.sv",

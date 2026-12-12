@@ -101,13 +101,18 @@ module tb_smoke;
         begin : wait_loop
             repeat (400) begin
                 @(posedge clk);
-                if (trap) disable wait_loop;
+                if (dut.u_core.mcause == 32'd3) disable wait_loop;
             end
         end
 
-        if (!trap) $fatal(1, "Expected EBREAK trap was not observed");
-        if (pc_debug !== 32'h0000_0058)
-            $fatal(1, "Unexpected trap PC: got %h expected 00000058", pc_debug);
+        if (dut.u_core.mcause !== 32'd3)
+            $fatal(1, "Expected EBREAK trap (mcause=3), got mcause=%0d", dut.u_core.mcause);
+        if (dut.u_core.mepc !== 32'h0000_0058)
+            $fatal(1, "Unexpected mepc: got %h expected 00000058", dut.u_core.mepc);
+        if (pc_debug !== 32'h0000_0000)
+            $fatal(1, "Unexpected trap target PC: got %h expected 00000000", pc_debug);
+        if (trap !== 1'b0)
+            $fatal(1, "Core should trap to mtvec rather than halting");
         if (mem[64] !== 32'hffff_fffb) $fatal(1, "mem[64] mismatch: %h", mem[64]);
         if (mem[66] !== 32'h1234_5678) $fatal(1, "mem[66] mismatch: %h", mem[66]);
         if (mem[67] !== 32'h0000_fffb) $fatal(1, "mem[67] mismatch: %h", mem[67]);
@@ -115,7 +120,8 @@ module tb_smoke;
         if (mem[69] !== 32'h0000_0000) $fatal(1, "mem[69] mismatch: %h", mem[69]);
         if (mem[70] !== 32'h0000_00fb) $fatal(1, "mem[70] mismatch: %h", mem[70]);
 
-        $display("BIRTHDAY-CORE smoke test PASSED. PC=%h", pc_debug);
+        $display("BIRTHDAY-CORE smoke test PASSED. mepc=%h mcause=%0d pc=%h",
+                 dut.u_core.mepc, dut.u_core.mcause, pc_debug);
         $finish;
     end
 endmodule

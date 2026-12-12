@@ -1,3 +1,4 @@
+`timescale 1ns/1ps
 module birthday_core (
     input  logic        clk,
     input  logic        rst_n,
@@ -24,6 +25,7 @@ module birthday_core (
 
     logic [31:0] regs [0:31];
     logic [31:0] pc, instr;
+    logic [31:0] mstatus, mtvec, mepc, mcause, mtval, mscratch;
     logic [31:0] mem_addr_q, mem_wdata_q;
     logic [3:0]  mem_wstrb_q;
     logic        mem_write_q;
@@ -60,11 +62,16 @@ module birthday_core (
     assign imm_b = {{19{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
     assign imm_u = {instr[31:12], 12'b0};
     assign imm_j = {{11{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
-    assign imm = (opcode == 7'b0010011 || opcode == 7'b0000011 || opcode == 7'b1100111) ? imm_i :
-                 (opcode == 7'b0100011) ? imm_s :
-                 (opcode == 7'b1100011) ? imm_b :
-                 (opcode == 7'b1101111) ? imm_j :
-                 (opcode == 7'b0110111 || opcode == 7'b0010111) ? imm_u : 32'b0;
+    always_comb begin
+        case (opcode)
+            7'b0010011, 7'b0000011, 7'b1100111: imm = imm_i;
+            7'b0100011:                         imm = imm_s;
+            7'b1100011:                         imm = imm_b;
+            7'b1101111:                         imm = imm_j;
+            7'b0110111, 7'b0010111:             imm = imm_u;
+            default:                            imm = 32'b0;
+        endcase
+    end
 
     always_comb begin
         alu_y = 32'b0;
@@ -165,6 +172,12 @@ module birthday_core (
             pc <= 32'h0000_0000;
             instr <= 32'h0000_0013;
             trap <= 1'b0;
+            mstatus <= 32'h0000_0000;
+            mtvec <= 32'h0000_0000;
+            mepc <= 32'h0000_0000;
+            mcause <= 32'h0000_0000;
+            mtval <= 32'h0000_0000;
+            mscratch <= 32'h0000_0000;
             mem_addr_q <= 0;
             mem_wdata_q <= 0;
             mem_wstrb_q <= 0;
@@ -182,8 +195,13 @@ module birthday_core (
                     case (opcode)
                         7'b0110111, 7'b0010111, 7'b0010011, 7'b0110011: begin
                             if (alu_illegal) begin
-                                trap <= 1'b1;
-                                state <= HALT;
+                                mepc <= pc;
+                                mcause <= 32'd2;
+                                mtval <= instr;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
                             end else begin
                                 if (rd != 0) regs[rd] <= alu_y;
                                 pc <= pc_plus4;
@@ -192,8 +210,13 @@ module birthday_core (
                         end
                         7'b1101111: begin
                             if (jump_target[1:0] != 2'b00) begin
-                                trap <= 1'b1;
-                                state <= HALT;
+                                mepc <= pc;
+                                mcause <= 32'd0;
+                                mtval <= jump_target;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
                             end else begin
                                 if (rd != 0) regs[rd] <= pc_plus4;
                                 pc <= jump_target;
@@ -201,9 +224,22 @@ module birthday_core (
                             end
                         end
                         7'b1100111: begin
-                            if (funct3 != 3'b000 || jump_target[1:0] != 2'b00) begin
-                                trap <= 1'b1;
-                                state <= HALT;
+                            if (funct3 != 3'b000) begin
+                                mepc <= pc;
+                                mcause <= 32'd2;
+                                mtval <= instr;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
+                            end else if (jump_target[1:0] != 2'b00) begin
+                                mepc <= pc;
+                                mcause <= 32'd0;
+                                mtval <= jump_target;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
                             end else begin
                                 if (rd != 0) regs[rd] <= pc_plus4;
                                 pc <= jump_target;
@@ -211,9 +247,22 @@ module birthday_core (
                             end
                         end
                         7'b1100011: begin
-                            if (alu_illegal || (branch_taken && (branch_target[1:0] != 2'b00))) begin
-                                trap <= 1'b1;
-                                state <= HALT;
+                            if (alu_illegal) begin
+                                mepc <= pc;
+                                mcause <= 32'd2;
+                                mtval <= instr;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
+                            end else if (branch_taken && (branch_target[1:0] != 2'b00)) begin
+                                mepc <= pc;
+                                mcause <= 32'd0;
+                                mtval <= branch_target;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
                             end else begin
                                 pc <= branch_taken ? branch_target : pc_plus4;
                                 state <= FETCH_REQ;
@@ -236,8 +285,13 @@ module birthday_core (
                                     end
                                     3'b001: begin
                                         if (eff_addr[0]) begin
-                                            trap <= 1'b1;
-                                            state <= HALT;
+                                            mepc <= pc;
+                                            mcause <= 32'd6;
+                                            mtval <= eff_addr;
+                                            mstatus[7] <= mstatus[3];
+                                            mstatus[3] <= 1'b0;
+                                            pc <= {mtvec[31:2], 2'b00};
+                                            state <= FETCH_REQ;
                                         end else begin
                                             mem_wstrb_q <= 4'b0011 << {eff_addr[1], 1'b0};
                                             pc <= pc_plus4;
@@ -246,8 +300,13 @@ module birthday_core (
                                     end
                                     3'b010: begin
                                         if (eff_addr[1:0] != 2'b00) begin
-                                            trap <= 1'b1;
-                                            state <= HALT;
+                                            mepc <= pc;
+                                            mcause <= 32'd6;
+                                            mtval <= eff_addr;
+                                            mstatus[7] <= mstatus[3];
+                                            mstatus[3] <= 1'b0;
+                                            pc <= {mtvec[31:2], 2'b00};
+                                            state <= FETCH_REQ;
                                         end else begin
                                             mem_wstrb_q <= 4'b1111;
                                             pc <= pc_plus4;
@@ -255,8 +314,13 @@ module birthday_core (
                                         end
                                     end
                                     default: begin
-                                        trap <= 1'b1;
-                                        state <= HALT;
+                                        mepc <= pc;
+                                        mcause <= 32'd2;
+                                        mtval <= instr;
+                                        mstatus[7] <= mstatus[3];
+                                        mstatus[3] <= 1'b0;
+                                        pc <= {mtvec[31:2], 2'b00};
+                                        state <= FETCH_REQ;
                                     end
                                 endcase
                             end else begin
@@ -267,8 +331,13 @@ module birthday_core (
                                     end
                                     3'b001, 3'b101: begin
                                         if (eff_addr[0]) begin
-                                            trap <= 1'b1;
-                                            state <= HALT;
+                                            mepc <= pc;
+                                            mcause <= 32'd4;
+                                            mtval <= eff_addr;
+                                            mstatus[7] <= mstatus[3];
+                                            mstatus[3] <= 1'b0;
+                                            pc <= {mtvec[31:2], 2'b00};
+                                            state <= FETCH_REQ;
                                         end else begin
                                             pc <= pc_plus4;
                                             state <= MEM_REQ;
@@ -276,23 +345,75 @@ module birthday_core (
                                     end
                                     3'b010: begin
                                         if (eff_addr[1:0] != 2'b00) begin
-                                            trap <= 1'b1;
-                                            state <= HALT;
+                                            mepc <= pc;
+                                            mcause <= 32'd4;
+                                            mtval <= eff_addr;
+                                            mstatus[7] <= mstatus[3];
+                                            mstatus[3] <= 1'b0;
+                                            pc <= {mtvec[31:2], 2'b00};
+                                            state <= FETCH_REQ;
                                         end else begin
                                             pc <= pc_plus4;
                                             state <= MEM_REQ;
                                         end
                                     end
                                     default: begin
-                                        trap <= 1'b1;
-                                        state <= HALT;
+                                        mepc <= pc;
+                                        mcause <= 32'd2;
+                                        mtval <= instr;
+                                        mstatus[7] <= mstatus[3];
+                                        mstatus[3] <= 1'b0;
+                                        pc <= {mtvec[31:2], 2'b00};
+                                        state <= FETCH_REQ;
                                     end
                                 endcase
                             end
                         end
                         7'b0001111: begin pc <= pc_plus4; state <= FETCH_REQ; end // FENCE no-op
-                        7'b1110011: begin trap <= 1'b1; state <= HALT; end
-                        default: begin trap <= 1'b1; state <= HALT; end
+                        7'b1110011: begin
+                            if (instr == 32'h0000_0073) begin // ECALL
+                                mepc <= pc;
+                                mcause <= 32'd11;
+                                mtval <= 32'b0;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
+                            end else if (instr == 32'h0010_0073) begin // EBREAK
+                                mepc <= pc;
+                                mcause <= 32'd3;
+                                mtval <= pc;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
+                            end else if (instr == 32'h3020_0073) begin // MRET
+                                pc <= mepc;
+                                mstatus[3] <= mstatus[7];
+                                mstatus[7] <= 1'b1;
+                                state <= FETCH_REQ;
+                            end else if (instr == 32'h1050_0073) begin // WFI no-op
+                                pc <= pc_plus4;
+                                state <= FETCH_REQ;
+                            end else begin
+                                mepc <= pc;
+                                mcause <= 32'd2;
+                                mtval <= instr;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
+                            end
+                        end
+                        default: begin
+                            mepc <= pc;
+                            mcause <= 32'd2;
+                            mtval <= instr;
+                            mstatus[7] <= mstatus[3];
+                            mstatus[3] <= 1'b0;
+                            pc <= {mtvec[31:2], 2'b00};
+                            state <= FETCH_REQ;
+                        end
                     endcase
                 end
                 MEM_REQ: if (d_req_ready) state <= MEM_WAIT;

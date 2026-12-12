@@ -1,3 +1,4 @@
+`timescale 1ns/1ps
 module direct_mapped_cache #(
     parameter integer LINES = 256,
     parameter integer READ_ONLY = 0
