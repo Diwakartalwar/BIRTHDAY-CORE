@@ -119,7 +119,7 @@ module birthday_soc (
         .pc_debug(pc_debug), .trap(trap)
     );
 
-    direct_mapped_cache #(.LINES(256), .READ_ONLY(1)) u_icache (
+    direct_mapped_cache #(.LINES(1024), .READ_ONLY(1)) u_icache (
         .clk(clk), .rst_n(rst_n),
         .req_valid(ic_req_valid), .req_ready(ic_req_ready), .req_write(1'b0),
         .req_addr(ic_req_addr), .req_wdata(32'b0), .req_wstrb(4'b0), .invalidate(icache_inv),
@@ -130,7 +130,7 @@ module birthday_soc (
         .mem_resp_rdata(ic_mem_resp_rdata)
     );
 
-    direct_mapped_cache #(.LINES(256), .READ_ONLY(0)) u_dcache (
+    direct_mapped_cache #(.LINES(1024), .READ_ONLY(0)) u_dcache (
         .clk(clk), .rst_n(rst_n),
         .req_valid(dcache_req_valid), .req_ready(dcache_req_ready), .req_write(dc_req_write),
         .req_addr(dc_req_addr), .req_wdata(dc_req_wdata), .req_wstrb(dc_req_wstrb), .invalidate(1'b0),
