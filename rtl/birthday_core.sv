@@ -37,7 +37,7 @@ module birthday_core (
     logic [31:0] rs1, rs2, imm, imm_i, imm_s, imm_b, imm_u, imm_j, alu_y;
     logic [31:0] pc_plus4, eff_addr, jump_target, branch_target;
     logic [6:0] opcode;
-    logic [4:0] rd, rs1_idx, rs2_idx;
+    logic [4:0] rd, rs1_idx, rs2_idx, shamt_i, shamt_r;
     logic [2:0] funct3;
     logic [6:0] funct7;
     logic branch_taken;
@@ -55,6 +55,8 @@ module birthday_core (
     assign rs1_idx = instr[19:15];
     assign rs2_idx = instr[24:20];
     assign funct7 = instr[31:25];
+    assign shamt_i = instr[24:20];
+    assign shamt_r = rs2[4:0];
     assign rs1 = (rs1_idx == 0) ? 32'b0 : regs[rs1_idx];
     assign rs2 = (rs2_idx == 0) ? 32'b0 : regs[rs2_idx];
     assign pc_debug = pc;
@@ -110,12 +112,12 @@ module birthday_core (
                     3'b110: alu_y = rs1 | imm;
                     3'b111: alu_y = rs1 & imm;
                     3'b001: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 << instr[24:20];
+                        if (funct7 == 7'b0000000) alu_y = rs1 << shamt_i;
                         else alu_illegal = 1'b1;
                     end
                     3'b101: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 >> instr[24:20];
-                        else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> instr[24:20]);
+                        if (funct7 == 7'b0000000) alu_y = rs1 >> shamt_i;
+                        else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> shamt_i);
                         else alu_illegal = 1'b1;
                     end
                     default: alu_illegal = 1'b1;
@@ -129,7 +131,7 @@ module birthday_core (
                         else alu_illegal = 1'b1;
                     end
                     3'b001: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 << rs2[4:0];
+                        if (funct7 == 7'b0000000) alu_y = rs1 << shamt_r;
                         else alu_illegal = 1'b1;
                     end
                     3'b010: begin
@@ -145,8 +147,8 @@ module birthday_core (
                         else alu_illegal = 1'b1;
                     end
                     3'b101: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 >> rs2[4:0];
-                        else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> rs2[4:0]);
+                        if (funct7 == 7'b0000000) alu_y = rs1 >> shamt_r;
+                        else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> shamt_r);
                         else alu_illegal = 1'b1;
                     end
                     3'b110: begin
@@ -184,6 +186,37 @@ module birthday_core (
     assign d_req_wstrb = mem_wstrb_q;
 
     always_comb begin
+        csr_valid = 1'b1;
+        csr_rdata = 32'b0;
+        case (csr_addr)
+            12'h300: csr_rdata = mstatus;
+            12'h301: csr_rdata = 32'h4000_0100; // misa: RV32I
+            12'h304: csr_rdata = mie;
+            12'h305: csr_rdata = mtvec;
+            12'h340: csr_rdata = mscratch;
+            12'h341: csr_rdata = mepc;
+            12'h342: csr_rdata = mcause;
+            12'h343: csr_rdata = mtval;
+            12'h344: csr_rdata = mip;
+            12'hB00, 12'hC00: csr_rdata = mcycle_lo;
+            12'hB80, 12'hC80: csr_rdata = mcycle_hi;
+            12'hB02, 12'hC02: csr_rdata = minstret_lo;
+            12'hB82, 12'hC82: csr_rdata = minstret_hi;
+            12'hF14: csr_rdata = 32'h0000_0000; // mhartid = 0
+            default: csr_valid = 1'b0;
+        endcase
+    end
+
+    always_comb begin
+        case (csr_op)
+            2'b01:   csr_wval = csr_src;
+            2'b10:   csr_wval = csr_rdata | csr_src;
+            2'b11:   csr_wval = csr_rdata & ~csr_src;
+            default: csr_wval = csr_rdata;
+        endcase
+    end
+
+    always_comb begin
         load_shifted = d_resp_rdata >> (load_offset_q * 8);
     end
 
@@ -194,11 +227,15 @@ module birthday_core (
             instr <= 32'h0000_0013;
             trap <= 1'b0;
             mstatus <= 32'h0000_0000;
+            mie <= 32'h0000_0000;
             mtvec <= 32'h0000_0000;
+            mscratch <= 32'h0000_0000;
             mepc <= 32'h0000_0000;
             mcause <= 32'h0000_0000;
             mtval <= 32'h0000_0000;
-            mscratch <= 32'h0000_0000;
+            mip <= 32'h0000_0000;
+            mcycle_cnt <= 64'd0;
+            minstret_cnt <= 64'd0;
             mem_addr_q <= 0;
             mem_wdata_q <= 0;
             mem_wstrb_q <= 0;
@@ -209,6 +246,7 @@ module birthday_core (
             for (n = 0; n < 32; n = n + 1) regs[n] <= 0;
         end else begin
             regs[0] <= 0;
+            mcycle_cnt <= mcycle_cnt + 64'd1;
             case (state)
                 FETCH_REQ: if (i_req_ready) state <= FETCH_WAIT;
                 FETCH_WAIT: if (i_resp_valid) begin instr <= i_resp_rdata; state <= EXEC; end
@@ -225,6 +263,7 @@ module birthday_core (
                                 state <= FETCH_REQ;
                             end else begin
                                 if (rd != 0) regs[rd] <= alu_y;
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= pc_plus4;
                                 state <= FETCH_REQ;
                             end
@@ -240,6 +279,7 @@ module birthday_core (
                                 state <= FETCH_REQ;
                             end else begin
                                 if (rd != 0) regs[rd] <= pc_plus4;
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= jump_target;
                                 state <= FETCH_REQ;
                             end
@@ -263,6 +303,7 @@ module birthday_core (
                                 state <= FETCH_REQ;
                             end else begin
                                 if (rd != 0) regs[rd] <= pc_plus4;
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= jump_target;
                                 state <= FETCH_REQ;
                             end
@@ -285,6 +326,7 @@ module birthday_core (
                                 pc <= {mtvec[31:2], 2'b00};
                                 state <= FETCH_REQ;
                             end else begin
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= branch_taken ? branch_target : pc_plus4;
                                 state <= FETCH_REQ;
                             end
@@ -390,9 +432,47 @@ module birthday_core (
                                 endcase
                             end
                         end
-                        7'b0001111: begin pc <= pc_plus4; state <= FETCH_REQ; end // FENCE no-op
+                        7'b0001111: begin
+                            minstret_cnt <= minstret_cnt + 64'd1;
+                            pc <= pc_plus4;
+                            state <= FETCH_REQ;
+                        end // FENCE no-op
                         7'b1110011: begin
-                            if (instr == 32'h0000_0073) begin // ECALL
+                            if (csr_is_op) begin
+                                if (csr_illegal) begin
+                                    mepc <= pc;
+                                    mcause <= 32'd2;
+                                    mtval <= instr;
+                                    mstatus[7] <= mstatus[3];
+                                    mstatus[3] <= 1'b0;
+                                    pc <= {mtvec[31:2], 2'b00};
+                                    state <= FETCH_REQ;
+                                end else begin
+                                    if (csr_do_read && (rd != 5'd0))
+                                        regs[rd] <= csr_rdata;
+                                    minstret_cnt <= minstret_cnt + 64'd1;
+                                    if (csr_do_write) begin
+                                        case (csr_addr)
+                                            12'h300: mstatus  <= csr_wval & 32'h0000_0088;
+                                            12'h301: ; // misa WARL
+                                            12'h304: mie      <= csr_wval & 32'h0000_0888;
+                                            12'h305: mtvec    <= {csr_wval[31:2], 2'b00};
+                                            12'h340: mscratch <= csr_wval;
+                                            12'h341: mepc     <= {csr_wval[31:2], 2'b00};
+                                            12'h342: mcause   <= csr_wval;
+                                            12'h343: mtval    <= csr_wval;
+                                            12'h344: ; // mip driven by interrupt lines
+                                            12'hB00: mcycle_cnt[31:0]    <= csr_wval;
+                                            12'hB80: mcycle_cnt[63:32]   <= csr_wval;
+                                            12'hB02: minstret_cnt[31:0]  <= csr_wval;
+                                            12'hB82: minstret_cnt[63:32] <= csr_wval;
+                                            default: ;
+                                        endcase
+                                    end
+                                    pc <= pc_plus4;
+                                    state <= FETCH_REQ;
+                                end
+                            end else if (instr == 32'h0000_0073) begin // ECALL
                                 mepc <= pc;
                                 mcause <= 32'd11;
                                 mtval <= 32'b0;
@@ -409,11 +489,13 @@ module birthday_core (
                                 pc <= {mtvec[31:2], 2'b00};
                                 state <= FETCH_REQ;
                             end else if (instr == 32'h3020_0073) begin // MRET
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= mepc;
                                 mstatus[3] <= mstatus[7];
                                 mstatus[7] <= 1'b1;
                                 state <= FETCH_REQ;
                             end else if (instr == 32'h1050_0073) begin // WFI no-op
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= pc_plus4;
                                 state <= FETCH_REQ;
                             end else begin
@@ -443,22 +525,27 @@ module birthday_core (
                         case (load_funct3_q)
                             3'b000: begin
                                 if (load_rd_q != 0) regs[load_rd_q] <= {{24{load_shifted[7]}}, load_shifted[7:0]};
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 state <= FETCH_REQ;
                             end
                             3'b001: begin
                                 if (load_rd_q != 0) regs[load_rd_q] <= {{16{load_shifted[15]}}, load_shifted[15:0]};
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 state <= FETCH_REQ;
                             end
                             3'b010: begin
                                 if (load_rd_q != 0) regs[load_rd_q] <= d_resp_rdata;
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 state <= FETCH_REQ;
                             end
                             3'b100: begin
                                 if (load_rd_q != 0) regs[load_rd_q] <= {24'b0, load_shifted[7:0]};
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 state <= FETCH_REQ;
                             end
                             3'b101: begin
                                 if (load_rd_q != 0) regs[load_rd_q] <= {16'b0, load_shifted[15:0]};
+                                minstret_cnt <= minstret_cnt + 64'd1;
                                 state <= FETCH_REQ;
                             end
                             default: begin
@@ -467,6 +554,7 @@ module birthday_core (
                             end
                         endcase
                     end else begin
+                        minstret_cnt <= minstret_cnt + 64'd1;
                         state <= FETCH_REQ;
                     end
                 end
