@@ -24,27 +24,20 @@ module direct_mapped_cache #(
     input  logic [31:0] mem_resp_rdata
 );
     localparam integer INDEX_W = $clog2(LINES);
+    localparam integer TAG_W   = 32 - INDEX_W - 2;
 
-    logic [31:0] data_array [0:LINES-1];
-    logic [21:0] tag_array  [0:LINES-1];
-    logic        valid_array[0:LINES-1];
+    logic [31:0]        data_array [0:LINES-1];
+    logic [TAG_W-1:0]   tag_array  [0:LINES-1];
+    logic               valid_array[0:LINES-1];
 
     typedef enum logic [2:0] {IDLE, MISS_SEND, MISS_WAIT, STORE_SEND, STORE_WAIT} state_t;
     state_t state;
 
-    logic [31:0] addr_q, wdata_q;
-    logic [3:0]  wstrb_q;
+    logic [31:0]        addr_q, wdata_q;
+    logic [3:0]         wstrb_q;
     logic [INDEX_W-1:0] index_q;
-    logic [21:0] tag_q;
-    logic [31:0] merged_word;
-    integer b;
-
-    always_comb begin
-        merged_word = data_array[index_q];
-        for (b = 0; b < 4; b = b + 1)
-            if (wstrb_q[b])
-                merged_word[b*8 +: 8] = wdata_q[b*8 +: 8];
-    end
+    logic [TAG_W-1:0]   tag_q;
+    integer i, k;
 
     assign req_ready = (state == IDLE);
     assign mem_req_valid = (state == MISS_SEND) || (state == STORE_SEND);
@@ -63,7 +56,7 @@ module direct_mapped_cache #(
             wstrb_q <= 4'b0;
             index_q <= '0;
             tag_q <= '0;
-            for (integer i = 0; i < LINES; i = i + 1)
+            for (i = 0; i < LINES; i = i + 1)
                 valid_array[i] <= 1'b0;
         end else begin
             resp_valid <= 1'b0;
@@ -79,7 +72,7 @@ module direct_mapped_cache #(
                         if (req_write && !READ_ONLY) begin
                             if (valid_array[req_addr[INDEX_W+1:2]] &&
                                 tag_array[req_addr[INDEX_W+1:2]] == req_addr[31:INDEX_W+2]) begin
-                                for (integer k = 0; k < 4; k = k + 1)
+                                for (k = 0; k < 4; k = k + 1)
                                     if (req_wstrb[k])
                                         data_array[req_addr[INDEX_W+1:2]][k*8 +: 8] <= req_wdata[k*8 +: 8];
                             end

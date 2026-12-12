@@ -2,6 +2,6 @@
   "topModule": "birthday_soc",
   "simulationTop": "tb_smoke",
   "includePaths": [],
-  "simulator": "verilator",
+  "simulator": "iverilog",
   "toolchainPath": ""
 }

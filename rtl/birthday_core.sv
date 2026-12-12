@@ -30,13 +30,14 @@ module birthday_core (
     logic [4:0]  load_rd_q;
     logic [2:0]  load_funct3_q;
     logic [1:0]  load_offset_q;
-    logic [31:0] pc_next;
-    logic [31:0] rs1, rs2, imm, alu_a, alu_b, alu_y;
+    logic [31:0] rs1, rs2, imm, alu_y;
+    logic [31:0] pc_plus4, eff_addr, jump_target, branch_target;
     logic [6:0] opcode;
     logic [4:0] rd, rs1_idx, rs2_idx;
     logic [2:0] funct3;
     logic [6:0] funct7;
     logic branch_taken;
+    logic alu_illegal;
     logic [31:0] load_shifted;
     integer n;
 
@@ -49,6 +50,10 @@ module birthday_core (
     assign rs1 = (rs1_idx == 0) ? 32'b0 : regs[rs1_idx];
     assign rs2 = (rs2_idx == 0) ? 32'b0 : regs[rs2_idx];
     assign pc_debug = pc;
+    assign pc_plus4 = pc + 32'd4;
+    assign eff_addr = rs1 + imm;
+    assign branch_target = pc + imm;
+    assign jump_target = (opcode == 7'b1100111) ? (eff_addr & 32'hffff_fffe) : (pc + imm);
 
     always_comb begin
         imm = 32'b0;
@@ -68,38 +73,69 @@ module birthday_core (
     end
 
     always_comb begin
-        alu_a = rs1;
-        alu_b = rs2;
         alu_y = 32'b0;
         branch_taken = 1'b0;
+        alu_illegal = 1'b0;
         case (opcode)
             7'b0110111: alu_y = imm;                 // LUI
             7'b0010111: alu_y = pc + imm;            // AUIPC
             7'b0010011: begin                        // OP-IMM
-                alu_b = imm;
                 case (funct3)
                     3'b000: alu_y = rs1 + imm;
-                    3'b010: alu_y = ($signed(rs1) < $signed(imm)) ? 1 : 0;
-                    3'b011: alu_y = (rs1 < imm) ? 1 : 0;
+                    3'b010: alu_y = ($signed(rs1) < $signed(imm)) ? 32'd1 : 32'd0;
+                    3'b011: alu_y = (rs1 < imm) ? 32'd1 : 32'd0;
                     3'b100: alu_y = rs1 ^ imm;
                     3'b110: alu_y = rs1 | imm;
                     3'b111: alu_y = rs1 & imm;
-                    3'b001: alu_y = rs1 << instr[24:20];
-                    3'b101: alu_y = instr[30] ? ($signed(rs1) >>> instr[24:20]) : (rs1 >> instr[24:20]);
-                    default: alu_y = 0;
+                    3'b001: begin
+                        if (funct7 == 7'b0000000) alu_y = rs1 << instr[24:20];
+                        else alu_illegal = 1'b1;
+                    end
+                    3'b101: begin
+                        if (funct7 == 7'b0000000) alu_y = rs1 >> instr[24:20];
+                        else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> instr[24:20]);
+                        else alu_illegal = 1'b1;
+                    end
+                    default: alu_illegal = 1'b1;
                 endcase
             end
             7'b0110011: begin                        // OP
                 case (funct3)
-                    3'b000: alu_y = instr[30] ? (rs1 - rs2) : (rs1 + rs2);
-                    3'b001: alu_y = rs1 << rs2[4:0];
-                    3'b010: alu_y = ($signed(rs1) < $signed(rs2)) ? 1 : 0;
-                    3'b011: alu_y = (rs1 < rs2) ? 1 : 0;
-                    3'b100: alu_y = rs1 ^ rs2;
-                    3'b101: alu_y = instr[30] ? ($signed(rs1) >>> rs2[4:0]) : (rs1 >> rs2[4:0]);
-                    3'b110: alu_y = rs1 | rs2;
-                    3'b111: alu_y = rs1 & rs2;
-                    default: alu_y = 0;
+                    3'b000: begin
+                        if (funct7 == 7'b0000000) alu_y = rs1 + rs2;
+                        else if (funct7 == 7'b0100000) alu_y = rs1 - rs2;
+                        else alu_illegal = 1'b1;
+                    end
+                    3'b001: begin
+                        if (funct7 == 7'b0000000) alu_y = rs1 << rs2[4:0];
+                        else alu_illegal = 1'b1;
+                    end
+                    3'b010: begin
+                        if (funct7 == 7'b0000000) alu_y = ($signed(rs1) < $signed(rs2)) ? 32'd1 : 32'd0;
+                        else alu_illegal = 1'b1;
+                    end
+                    3'b011: begin
+                        if (funct7 == 7'b0000000) alu_y = (rs1 < rs2) ? 32'd1 : 32'd0;
+                        else alu_illegal = 1'b1;
+                    end
+                    3'b100: begin
+                        if (funct7 == 7'b0000000) alu_y = rs1 ^ rs2;
+                        else alu_illegal = 1'b1;
+                    end
+                    3'b101: begin
+                        if (funct7 == 7'b0000000) alu_y = rs1 >> rs2[4:0];
+                        else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> rs2[4:0]);
+                        else alu_illegal = 1'b1;
+                    end
+                    3'b110: begin
+                        if (funct7 == 7'b0000000) alu_y = rs1 | rs2;
+                        else alu_illegal = 1'b1;
+                    end
+                    3'b111: begin
+                        if (funct7 == 7'b0000000) alu_y = rs1 & rs2;
+                        else alu_illegal = 1'b1;
+                    end
+                    default: alu_illegal = 1'b1;
                 endcase
             end
             7'b1100011: begin                        // BRANCH
@@ -110,10 +146,10 @@ module birthday_core (
                     3'b101: branch_taken = ($signed(rs1) >= $signed(rs2));
                     3'b110: branch_taken = (rs1 < rs2);
                     3'b111: branch_taken = (rs1 >= rs2);
-                    default: branch_taken = 1'b0;
+                    default: alu_illegal = 1'b1;
                 endcase
             end
-            default: alu_y = rs1 + rs2;
+            default: alu_y = 32'b0;
         endcase
     end
 
@@ -149,74 +185,121 @@ module birthday_core (
                 FETCH_REQ: if (i_req_ready) state <= FETCH_WAIT;
                 FETCH_WAIT: if (i_resp_valid) begin instr <= i_resp_rdata; state <= EXEC; end
                 EXEC: begin
-                    pc_next = pc + 4;
                     case (opcode)
                         7'b0110111, 7'b0010111, 7'b0010011, 7'b0110011: begin
-                            if (rd != 0) regs[rd] <= alu_y;
-                        end
-                        7'b1101111: begin
-                            if (rd != 0) regs[rd] <= pc + 4;
-                            pc_next = pc + imm;
-                        end
-                        7'b1100111: begin
-                            if (funct3 != 0) begin trap <= 1; state <= HALT; end
-                            else begin
-                                if (rd != 0) regs[rd] <= pc + 4;
-                                pc_next = (rs1 + imm) & 32'hffff_fffe;
+                            if (alu_illegal) begin
+                                trap <= 1'b1;
+                                state <= HALT;
+                            end else begin
+                                if (rd != 0) regs[rd] <= alu_y;
+                                pc <= pc_plus4;
+                                state <= FETCH_REQ;
                             end
                         end
-                        7'b1100011: if (branch_taken) pc_next = pc + imm;
+                        7'b1101111: begin
+                            if (jump_target[1:0] != 2'b00) begin
+                                trap <= 1'b1;
+                                state <= HALT;
+                            end else begin
+                                if (rd != 0) regs[rd] <= pc_plus4;
+                                pc <= jump_target;
+                                state <= FETCH_REQ;
+                            end
+                        end
+                        7'b1100111: begin
+                            if (funct3 != 3'b000 || jump_target[1:0] != 2'b00) begin
+                                trap <= 1'b1;
+                                state <= HALT;
+                            end else begin
+                                if (rd != 0) regs[rd] <= pc_plus4;
+                                pc <= jump_target;
+                                state <= FETCH_REQ;
+                            end
+                        end
+                        7'b1100011: begin
+                            if (alu_illegal || (branch_taken && (branch_target[1:0] != 2'b00))) begin
+                                trap <= 1'b1;
+                                state <= HALT;
+                            end else begin
+                                pc <= branch_taken ? branch_target : pc_plus4;
+                                state <= FETCH_REQ;
+                            end
+                        end
                         7'b0000011, 7'b0100011: begin
-                            mem_addr_q <= rs1 + imm;
+                            mem_addr_q <= eff_addr;
                             mem_write_q <= (opcode == 7'b0100011);
-                            mem_wdata_q <= rs2 << (((rs1 + imm) & 32'd3) * 8);
+                            mem_wdata_q <= rs2 << (eff_addr[1:0] * 8);
                             mem_wstrb_q <= 4'b0000;
                             load_rd_q <= rd;
                             load_funct3_q <= funct3;
-                            load_offset_q <= (rs1 + imm) & 2'b11;
-                            state <= MEM_REQ;
+                            load_offset_q <= eff_addr[1:0];
                             if (opcode == 7'b0100011) begin
                                 case (funct3)
-                                    3'b000: mem_wstrb_q <= 4'b0001 << ((rs1 + imm) & 2'b11);
+                                    3'b000: begin
+                                        mem_wstrb_q <= 4'b0001 << eff_addr[1:0];
+                                        pc <= pc_plus4;
+                                        state <= MEM_REQ;
+                                    end
                                     3'b001: begin
-                                        if ((rs1 + imm) & 32'd1) begin trap <= 1; state <= HALT; end
-                                        else mem_wstrb_q <= 4'b0011 << ((rs1 + imm) & 2'b10);
+                                        if (eff_addr[0]) begin
+                                            trap <= 1'b1;
+                                            state <= HALT;
+                                        end else begin
+                                            mem_wstrb_q <= 4'b0011 << {eff_addr[1], 1'b0};
+                                            pc <= pc_plus4;
+                                            state <= MEM_REQ;
+                                        end
                                     end
                                     3'b010: begin
-                                        if ((rs1 + imm) & 32'd3) begin trap <= 1; state <= HALT; end
-                                        else mem_wstrb_q <= 4'b1111;
+                                        if (eff_addr[1:0] != 2'b00) begin
+                                            trap <= 1'b1;
+                                            state <= HALT;
+                                        end else begin
+                                            mem_wstrb_q <= 4'b1111;
+                                            pc <= pc_plus4;
+                                            state <= MEM_REQ;
+                                        end
                                     end
-                                    default: begin trap <= 1; state <= HALT; end
+                                    default: begin
+                                        trap <= 1'b1;
+                                        state <= HALT;
+                                    end
                                 endcase
                             end else begin
                                 case (funct3)
-                                    3'b000, 3'b100: mem_wstrb_q <= 0;
+                                    3'b000, 3'b100: begin
+                                        pc <= pc_plus4;
+                                        state <= MEM_REQ;
+                                    end
                                     3'b001, 3'b101: begin
-                                        if ((rs1 + imm) & 1) begin trap <= 1; state <= HALT; end
+                                        if (eff_addr[0]) begin
+                                            trap <= 1'b1;
+                                            state <= HALT;
+                                        end else begin
+                                            pc <= pc_plus4;
+                                            state <= MEM_REQ;
+                                        end
                                     end
                                     3'b010: begin
-                                        if ((rs1 + imm) & 3) begin trap <= 1; state <= HALT; end
+                                        if (eff_addr[1:0] != 2'b00) begin
+                                            trap <= 1'b1;
+                                            state <= HALT;
+                                        end else begin
+                                            pc <= pc_plus4;
+                                            state <= MEM_REQ;
+                                        end
                                     end
-                                    default: begin trap <= 1; state <= HALT; end
+                                    default: begin
+                                        trap <= 1'b1;
+                                        state <= HALT;
+                                    end
                                 endcase
                             end
-                            pc <= pc_next;
                         end
-                        7'b0001111: begin pc <= pc_next; state <= FETCH_REQ; end // FENCE no-op
-                        7'b1110011: begin trap <= 1; state <= HALT; end
-                        default: begin trap <= 1; state <= HALT; end
+                        7'b0001111: begin pc <= pc_plus4; state <= FETCH_REQ; end // FENCE no-op
+                        7'b1110011: begin trap <= 1'b1; state <= HALT; end
+                        default: begin trap <= 1'b1; state <= HALT; end
                     endcase
-                    if ((opcode == 7'b0110111) || (opcode == 7'b0010111) ||
-                        (opcode == 7'b0010011) || (opcode == 7'b0110011) ||
-                        (opcode == 7'b1100011) || (opcode == 7'b1101111) ||
-                        (opcode == 7'b0001111)) begin
-                        pc <= pc_next;
-                        state <= FETCH_REQ;
-                    end
-                    if (opcode == 7'b1100111 && funct3 == 0) begin
-                        pc <= (rs1 + imm) & 32'hffff_fffe;
-                        state <= FETCH_REQ;
-                    end
                 end
                 MEM_REQ: if (d_req_ready) state <= MEM_WAIT;
                 MEM_WAIT: if (d_resp_valid) begin
