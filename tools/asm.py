@@ -24,7 +24,7 @@ CSRS = {
     "mscratch": 0x340, "mepc": 0x341, "mcause": 0x342, "mtval": 0x343, "mip": 0x344,
     "mcycle": 0xB00, "minstret": 0xB02, "mcycleh": 0xB80, "minstreth": 0xB82,
     "cycle": 0xC00, "instret": 0xC02, "cycleh": 0xC80, "instreth": 0xC82,
-    "mhartid": 0xF14,
+    "mhartid": 0xF14, "mvendorid": 0xF11, "marchid": 0xF12, "mimpid": 0xF13,
 }
 
 R_OPS = {
@@ -316,7 +316,8 @@ def self_test() -> None:
         ("divu x5, x6, x7",    0x027352B3),
         ("rem x8, x9, x10",    0x02A4E433),
         ("remu x10, x11, x12", 0x02C5F533),
-        ("fence.i",            0x0000100F),
+        ("fence.i",               0x0000100F),
+        ("csrrs a0, mimpid, zero", 0xF1302573),
     ]
     for asm_line, expected in checks:
         got = assemble(asm_line)[0]

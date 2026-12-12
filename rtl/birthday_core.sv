@@ -61,6 +61,7 @@ module birthday_core (
     logic        is_m_op, md_start, md_done;
     logic [31:0] md_y;
     logic [4:0]  muldiv_rd_q;
+    logic        csr_wr_mcycle, csr_wr_minstret;
     integer n;
 
     assign opcode = instr[6:0];
@@ -212,6 +213,10 @@ module birthday_core (
     );
 
     assign icache_inv = (state == EXEC) && (opcode == 7'b0001111) && (funct3 == 3'b001);
+    assign csr_wr_mcycle = (state == EXEC) && csr_is_op && !csr_illegal && csr_do_write &&
+                           ((csr_addr == 12'hB00) || (csr_addr == 12'hB80));
+    assign csr_wr_minstret = (state == EXEC) && csr_is_op && !csr_illegal && csr_do_write &&
+                             ((csr_addr == 12'hB02) || (csr_addr == 12'hB82));
     assign i_req_valid = (state == FETCH_REQ) && !irq_take;
     assign i_req_addr = pc;
     assign d_req_valid = (state == MEM_REQ);
@@ -237,7 +242,7 @@ module birthday_core (
             12'hB80, 12'hC80: csr_rdata = mcycle_hi;
             12'hB02, 12'hC02: csr_rdata = minstret_lo;
             12'hB82, 12'hC82: csr_rdata = minstret_hi;
-            12'hF14: csr_rdata = 32'h0000_0000; // mhartid = 0
+            12'hF11, 12'hF12, 12'hF13, 12'hF14: csr_rdata = 32'h0000_0000; // mvendorid, marchid, mimpid, mhartid = 0
             default: csr_valid = 1'b0;
         endcase
     end
@@ -282,7 +287,8 @@ module birthday_core (
             for (n = 0; n < 32; n = n + 1) regs[n] <= 0;
         end else begin
             regs[0] <= 0;
-            mcycle_cnt <= mcycle_cnt + 64'd1;
+            if (!csr_wr_mcycle)
+                mcycle_cnt <= mcycle_cnt + 64'd1;
             case (state)
                 FETCH_REQ: begin
                     if (irq_take) begin
@@ -525,7 +531,8 @@ module birthday_core (
                                 end else begin
                                     if (csr_do_read && (rd != 5'd0))
                                         regs[rd] <= csr_rdata;
-                                    minstret_cnt <= minstret_cnt + 64'd1;
+                                    if (!csr_wr_minstret)
+                                        minstret_cnt <= minstret_cnt + 64'd1;
                                     if (csr_do_write) begin
                                         case (csr_addr)
                                             12'h300: mstatus  <= csr_wval & 32'h0000_0088;
