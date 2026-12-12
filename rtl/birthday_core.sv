@@ -25,7 +25,9 @@ module birthday_core (
 
     logic [31:0] regs [0:31];
     logic [31:0] pc, instr;
-    logic [31:0] mstatus, mtvec, mepc, mcause, mtval, mscratch;
+    logic [31:0] mstatus, mie, mtvec, mscratch, mepc, mcause, mtval, mip;
+    logic [63:0] mcycle_cnt, minstret_cnt;
+    logic [31:0] mcycle_lo, mcycle_hi, minstret_lo, minstret_hi;
     logic [31:0] mem_addr_q, mem_wdata_q;
     logic [3:0]  mem_wstrb_q;
     logic        mem_write_q;
@@ -40,6 +42,10 @@ module birthday_core (
     logic [6:0] funct7;
     logic branch_taken;
     logic alu_illegal;
+    logic [11:0] csr_addr;
+    logic [1:0]  csr_op;
+    logic [31:0] csr_zimm, csr_src, csr_rdata, csr_wval;
+    logic        csr_is_op, csr_do_read, csr_do_write, csr_ro, csr_valid, csr_illegal;
     logic [31:0] load_shifted;
     integer n;
 
@@ -56,6 +62,21 @@ module birthday_core (
     assign eff_addr = rs1 + imm;
     assign branch_target = pc + imm;
     assign jump_target = (opcode == 7'b1100111) ? (eff_addr & 32'hffff_fffe) : (pc + imm);
+
+    assign mcycle_lo   = mcycle_cnt[31:0];
+    assign mcycle_hi   = mcycle_cnt[63:32];
+    assign minstret_lo = minstret_cnt[31:0];
+    assign minstret_hi = minstret_cnt[63:32];
+
+    assign csr_addr     = instr[31:20];
+    assign csr_op       = funct3[1:0];
+    assign csr_zimm     = {27'b0, rs1_idx};
+    assign csr_src      = funct3[2] ? csr_zimm : rs1;
+    assign csr_is_op    = (opcode == 7'b1110011) && (funct3 != 3'b000) && (funct3 != 3'b100);
+    assign csr_do_read  = (csr_op != 2'b01) || (rd != 5'd0);
+    assign csr_do_write = (csr_op == 2'b01) || (rs1_idx != 5'd0);
+    assign csr_ro       = (csr_addr[11:10] == 2'b11);
+    assign csr_illegal  = !csr_valid || (csr_ro && csr_do_write);
 
     assign imm_i = {{20{instr[31]}}, instr[31:20]};
     assign imm_s = {{20{instr[31]}}, instr[31:25], instr[11:7]};
