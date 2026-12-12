@@ -6,6 +6,7 @@ module birthday_core (
     input  logic        i_req_ready,
     output logic [31:0] i_req_addr,
     input  logic        i_resp_valid,
+    input  logic        i_resp_err,
     input  logic [31:0] i_resp_rdata,
 
     output logic        d_req_valid,
@@ -15,7 +16,10 @@ module birthday_core (
     output logic [31:0] d_req_wdata,
     output logic [3:0]  d_req_wstrb,
     input  logic        d_resp_valid,
+    input  logic        d_resp_err,
     input  logic [31:0] d_resp_rdata,
+
+    output logic        icache_inv,
 
     input  logic        irq_timer,
     input  logic        irq_soft,
@@ -32,7 +36,7 @@ module birthday_core (
     logic [31:0] mstatus, mie, mtvec, mscratch, mepc, mcause, mtval, mip;
     logic [63:0] mcycle_cnt, minstret_cnt;
     logic [31:0] mcycle_lo, mcycle_hi, minstret_lo, minstret_hi;
-    logic [31:0] mem_addr_q, mem_wdata_q;
+    logic [31:0] mem_addr_q, mem_wdata_q, mem_pc_q;
     logic [3:0]  mem_wstrb_q;
     logic        mem_write_q;
     logic [4:0]  load_rd_q;
@@ -207,6 +211,7 @@ module birthday_core (
         .done(md_done), .y(md_y)
     );
 
+    assign icache_inv = (state == EXEC) && (opcode == 7'b0001111) && (funct3 == 3'b001);
     assign i_req_valid = (state == FETCH_REQ) && !irq_take;
     assign i_req_addr = pc;
     assign d_req_valid = (state == MEM_REQ);
@@ -267,6 +272,7 @@ module birthday_core (
             minstret_cnt <= 64'd0;
             mem_addr_q <= 0;
             mem_wdata_q <= 0;
+            mem_pc_q <= 0;
             mem_wstrb_q <= 0;
             mem_write_q <= 0;
             load_rd_q <= 0;
@@ -291,7 +297,20 @@ module birthday_core (
                         state <= FETCH_WAIT;
                     end
                 end
-                FETCH_WAIT: if (i_resp_valid) begin instr <= i_resp_rdata; state <= EXEC; end
+                FETCH_WAIT: if (i_resp_valid) begin
+                    if (i_resp_err) begin
+                        mepc <= pc;
+                        mcause <= 32'd1;
+                        mtval <= pc;
+                        mstatus[7] <= mstatus[3];
+                        mstatus[3] <= 1'b0;
+                        pc <= {mtvec[31:2], 2'b00};
+                        state <= FETCH_REQ;
+                    end else begin
+                        instr <= i_resp_rdata;
+                        state <= EXEC;
+                    end
+                end
                 EXEC: begin
                     case (opcode)
                         7'b0110111, 7'b0010111, 7'b0010011, 7'b0110011: begin
@@ -378,6 +397,7 @@ module birthday_core (
                         end
                         7'b0000011, 7'b0100011: begin
                             mem_addr_q <= eff_addr;
+                            mem_pc_q <= pc;
                             mem_write_q <= (opcode == 7'b0100011);
                             mem_wdata_q <= rs2 << (eff_addr[1:0] * 8);
                             mem_wstrb_q <= 4'b0000;
@@ -478,10 +498,20 @@ module birthday_core (
                             end
                         end
                         7'b0001111: begin
-                            minstret_cnt <= minstret_cnt + 64'd1;
-                            pc <= pc_plus4;
-                            state <= FETCH_REQ;
-                        end // FENCE no-op
+                            if (funct3 == 3'b000 || funct3 == 3'b001) begin
+                                minstret_cnt <= minstret_cnt + 64'd1;
+                                pc <= pc_plus4;
+                                state <= FETCH_REQ;
+                            end else begin
+                                mepc <= pc;
+                                mcause <= 32'd2;
+                                mtval <= instr;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
+                            end
+                        end // FENCE / FENCE.I
                         7'b1110011: begin
                             if (csr_is_op) begin
                                 if (csr_illegal) begin
@@ -566,7 +596,15 @@ module birthday_core (
                 end
                 MEM_REQ: if (d_req_ready) state <= MEM_WAIT;
                 MEM_WAIT: if (d_resp_valid) begin
-                    if (!mem_write_q) begin
+                    if (d_resp_err) begin
+                        mepc <= mem_pc_q;
+                        mcause <= mem_write_q ? 32'd7 : 32'd5;
+                        mtval <= mem_addr_q;
+                        mstatus[7] <= mstatus[3];
+                        mstatus[3] <= 1'b0;
+                        pc <= {mtvec[31:2], 2'b00};
+                        state <= FETCH_REQ;
+                    end else if (!mem_write_q) begin
                         case (load_funct3_q)
                             3'b000: begin
                                 if (load_rd_q != 0) regs[load_rd_q] <= {{24{load_shifted[7]}}, load_shifted[7:0]};

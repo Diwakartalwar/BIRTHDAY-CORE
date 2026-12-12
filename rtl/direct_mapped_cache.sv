@@ -12,7 +12,9 @@ module direct_mapped_cache #(
     input  logic [31:0] req_addr,
     input  logic [31:0] req_wdata,
     input  logic [3:0]  req_wstrb,
+    input  logic        invalidate,
     output logic        resp_valid,
+    output logic        resp_err,
     output logic [31:0] resp_rdata,
 
     output logic        mem_req_valid,
@@ -22,6 +24,7 @@ module direct_mapped_cache #(
     output logic [31:0] mem_req_wdata,
     output logic [3:0]  mem_req_wstrb,
     input  logic        mem_resp_valid,
+    input  logic        mem_resp_err,
     input  logic [31:0] mem_resp_rdata
 );
     localparam integer INDEX_W = $clog2(LINES);
@@ -51,6 +54,7 @@ module direct_mapped_cache #(
         if (!rst_n) begin
             state <= IDLE;
             resp_valid <= 1'b0;
+            resp_err <= 1'b0;
             resp_rdata <= 32'b0;
             addr_q <= 32'b0;
             wdata_q <= 32'b0;
@@ -61,6 +65,7 @@ module direct_mapped_cache #(
                 valid_array[i] <= 1'b0;
         end else begin
             resp_valid <= 1'b0;
+            resp_err <= 1'b0;
             case (state)
                 IDLE: begin
                     if (req_valid && req_ready) begin
@@ -88,32 +93,65 @@ module direct_mapped_cache #(
                     end
                 end
                 MISS_SEND: begin
-                    if (mem_req_ready)
-                        state <= MISS_WAIT;
+                    if (mem_req_ready) begin
+                        if (mem_resp_valid) begin
+                            if (!mem_resp_err) begin
+                                data_array[index_q] <= mem_resp_rdata;
+                                tag_array[index_q] <= tag_q;
+                                valid_array[index_q] <= 1'b1;
+                            end
+                            resp_rdata <= mem_resp_rdata;
+                            resp_err <= mem_resp_err;
+                            resp_valid <= 1'b1;
+                            state <= IDLE;
+                        end else begin
+                            state <= MISS_WAIT;
+                        end
+                    end
                 end
                 MISS_WAIT: begin
                     if (mem_resp_valid) begin
-                        data_array[index_q] <= mem_resp_rdata;
-                        tag_array[index_q] <= tag_q;
-                        valid_array[index_q] <= 1'b1;
+                        if (!mem_resp_err) begin
+                            data_array[index_q] <= mem_resp_rdata;
+                            tag_array[index_q] <= tag_q;
+                            valid_array[index_q] <= 1'b1;
+                        end
                         resp_rdata <= mem_resp_rdata;
+                        resp_err <= mem_resp_err;
                         resp_valid <= 1'b1;
                         state <= IDLE;
                     end
                 end
                 STORE_SEND: begin
-                    if (mem_req_ready)
-                        state <= STORE_WAIT;
+                    if (mem_req_ready) begin
+                        if (mem_resp_valid) begin
+                            if (mem_resp_err)
+                                valid_array[index_q] <= 1'b0;
+                            resp_rdata <= 32'b0;
+                            resp_err <= mem_resp_err;
+                            resp_valid <= 1'b1;
+                            state <= IDLE;
+                        end else begin
+                            state <= STORE_WAIT;
+                        end
+                    end
                 end
                 STORE_WAIT: begin
                     if (mem_resp_valid) begin
+                        if (mem_resp_err)
+                            valid_array[index_q] <= 1'b0;
                         resp_rdata <= 32'b0;
+                        resp_err <= mem_resp_err;
                         resp_valid <= 1'b1;
                         state <= IDLE;
                     end
                 end
                 default: state <= IDLE;
             endcase
+            if (invalidate) begin
+                for (i = 0; i < LINES; i = i + 1)
+                    valid_array[i] <= 1'b0;
+            end
         end
     end
 

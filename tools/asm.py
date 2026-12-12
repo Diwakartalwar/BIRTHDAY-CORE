@@ -274,6 +274,8 @@ def assemble(src: str, base_addr: int = 0) -> list[int]:
                     raise ValueError("jalr expects rd, imm(rs1) or rd, rs1, imm")
             elif op == "fence":
                 word = 0x0FF0000F if not ops else 0x0000000F
+            elif op == "fence.i":
+                word = 0x0000100F
             elif op == "ecall":
                 word = 0x00000073
             elif op == "ebreak":
@@ -314,6 +316,7 @@ def self_test() -> None:
         ("divu x5, x6, x7",    0x027352B3),
         ("rem x8, x9, x10",    0x02A4E433),
         ("remu x10, x11, x12", 0x02C5F533),
+        ("fence.i",            0x0000100F),
     ]
     for asm_line, expected in checks:
         got = assemble(asm_line)[0]

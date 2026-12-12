@@ -26,11 +26,11 @@ module tb_traps;
         .clk(clk), .rst_n(rst_n),
         .imem_req_valid(imem_req_valid), .imem_req_ready(imem_req_ready),
         .imem_req_addr(imem_req_addr), .imem_resp_valid(imem_resp_valid),
-        .imem_resp_rdata(imem_resp_rdata),
+        .imem_resp_err(1'b0), .imem_resp_rdata(imem_resp_rdata),
         .dmem_req_valid(dmem_req_valid), .dmem_req_ready(dmem_req_ready),
         .dmem_req_write(dmem_req_write), .dmem_req_addr(dmem_req_addr),
         .dmem_req_wdata(dmem_req_wdata), .dmem_req_wstrb(dmem_req_wstrb),
-        .dmem_resp_valid(dmem_resp_valid), .dmem_resp_rdata(dmem_resp_rdata),
+        .dmem_resp_valid(dmem_resp_valid), .dmem_resp_err(1'b0), .dmem_resp_rdata(dmem_resp_rdata),
         .irq_timer(1'b0), .irq_soft(1'b0), .irq_ext(1'b0),
         .pc_debug(pc_debug), .trap(trap)
     );

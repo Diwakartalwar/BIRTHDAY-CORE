@@ -16,6 +16,9 @@ if errorlevel 1 exit /b 1
 python tools\asm.py tb\prog_m.s -o tb\prog_m.hex
 if errorlevel 1 exit /b 1
 
+python tools\asm.py tb\prog_bus.s -o tb\prog_bus.hex
+if errorlevel 1 exit /b 1
+
 iverilog -g2012 -Wall -s tb_smoke -o "%TEMP%\simv_smoke.out" rtl\direct_mapped_cache.sv rtl\birthday_muldiv.sv rtl\birthday_core.sv rtl\birthday_soc.sv tb\rv32i_cov.sv tb\tb_smoke.sv
 if errorlevel 1 exit /b 1
 vvp "%TEMP%\simv_smoke.out"
@@ -44,6 +47,11 @@ if errorlevel 1 exit /b 1
 iverilog -g2012 -Wall -s tb_m -o "%TEMP%\simv_m.out" rtl\direct_mapped_cache.sv rtl\birthday_muldiv.sv rtl\birthday_core.sv rtl\birthday_soc.sv tb\rv32i_cov.sv tb\tb_m.sv
 if errorlevel 1 exit /b 1
 vvp "%TEMP%\simv_m.out"
+if errorlevel 1 exit /b 1
+
+iverilog -g2012 -Wall -s tb_bus -o "%TEMP%\simv_bus.out" rtl\direct_mapped_cache.sv rtl\birthday_muldiv.sv rtl\birthday_core.sv rtl\birthday_soc.sv tb\rv32i_cov.sv tb\tb_bus.sv
+if errorlevel 1 exit /b 1
+vvp "%TEMP%\simv_bus.out"
 if errorlevel 1 exit /b 1
 
 echo ALL TESTS PASSED
