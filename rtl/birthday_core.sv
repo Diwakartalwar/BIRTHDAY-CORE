@@ -30,7 +30,7 @@ module birthday_core (
     logic [4:0]  load_rd_q;
     logic [2:0]  load_funct3_q;
     logic [1:0]  load_offset_q;
-    logic [31:0] rs1, rs2, imm, alu_y;
+    logic [31:0] rs1, rs2, imm, imm_i, imm_s, imm_b, imm_u, imm_j, alu_y;
     logic [31:0] pc_plus4, eff_addr, jump_target, branch_target;
     logic [6:0] opcode;
     logic [4:0] rd, rs1_idx, rs2_idx;
@@ -55,22 +55,16 @@ module birthday_core (
     assign branch_target = pc + imm;
     assign jump_target = (opcode == 7'b1100111) ? (eff_addr & 32'hffff_fffe) : (pc + imm);
 
-    always_comb begin
-        imm = 32'b0;
-        case (opcode)
-            7'b0010011, 7'b0000011, 7'b1100111:
-                imm = {{20{instr[31]}}, instr[31:20]};
-            7'b0100011:
-                imm = {{20{instr[31]}}, instr[31:25], instr[11:7]};
-            7'b1100011:
-                imm = {{19{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
-            7'b1101111:
-                imm = {{11{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
-            7'b0110111, 7'b0010111:
-                imm = {instr[31:12], 12'b0};
-            default: imm = 32'b0;
-        endcase
-    end
+    assign imm_i = {{20{instr[31]}}, instr[31:20]};
+    assign imm_s = {{20{instr[31]}}, instr[31:25], instr[11:7]};
+    assign imm_b = {{19{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
+    assign imm_u = {instr[31:12], 12'b0};
+    assign imm_j = {{11{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
+    assign imm = (opcode == 7'b0010011 || opcode == 7'b0000011 || opcode == 7'b1100111) ? imm_i :
+                 (opcode == 7'b0100011) ? imm_s :
+                 (opcode == 7'b1100011) ? imm_b :
+                 (opcode == 7'b1101111) ? imm_j :
+                 (opcode == 7'b0110111 || opcode == 7'b0010111) ? imm_u : 32'b0;
 
     always_comb begin
         alu_y = 32'b0;
@@ -303,17 +297,36 @@ module birthday_core (
                 end
                 MEM_REQ: if (d_req_ready) state <= MEM_WAIT;
                 MEM_WAIT: if (d_resp_valid) begin
-                    if (!mem_write_q && load_rd_q != 0) begin
+                    if (!mem_write_q) begin
                         case (load_funct3_q)
-                            3'b000: regs[load_rd_q] <= {{24{load_shifted[7]}}, load_shifted[7:0]};
-                            3'b001: regs[load_rd_q] <= {{16{load_shifted[15]}}, load_shifted[15:0]};
-                            3'b010: regs[load_rd_q] <= d_resp_rdata;
-                            3'b100: regs[load_rd_q] <= {24'b0, load_shifted[7:0]};
-                            3'b101: regs[load_rd_q] <= {16'b0, load_shifted[15:0]};
-                            default: begin trap <= 1; state <= HALT; end
+                            3'b000: begin
+                                if (load_rd_q != 0) regs[load_rd_q] <= {{24{load_shifted[7]}}, load_shifted[7:0]};
+                                state <= FETCH_REQ;
+                            end
+                            3'b001: begin
+                                if (load_rd_q != 0) regs[load_rd_q] <= {{16{load_shifted[15]}}, load_shifted[15:0]};
+                                state <= FETCH_REQ;
+                            end
+                            3'b010: begin
+                                if (load_rd_q != 0) regs[load_rd_q] <= d_resp_rdata;
+                                state <= FETCH_REQ;
+                            end
+                            3'b100: begin
+                                if (load_rd_q != 0) regs[load_rd_q] <= {24'b0, load_shifted[7:0]};
+                                state <= FETCH_REQ;
+                            end
+                            3'b101: begin
+                                if (load_rd_q != 0) regs[load_rd_q] <= {16'b0, load_shifted[15:0]};
+                                state <= FETCH_REQ;
+                            end
+                            default: begin
+                                trap <= 1'b1;
+                                state <= HALT;
+                            end
                         endcase
+                    end else begin
+                        state <= FETCH_REQ;
                     end
-                    if (state != HALT) state <= FETCH_REQ;
                 end
                 HALT: state <= HALT;
                 default: state <= HALT;
