@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "name": "BIRTHDAY-CORE",
+  "files": [
+    "rtl/birthday_core.sv",
+    "rtl/birthday_soc.sv",
+    "rtl/direct_mapped_cache.sv",
+    "tb/tb_smoke.sv"
+  ],
+  "folders": [
+    "rtl",
+    "tb"
+  ]
+}
