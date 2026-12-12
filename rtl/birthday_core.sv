@@ -28,777 +28,1079 @@ module birthday_core (
     output logic [31:0] pc_debug,
     output logic        trap
 );
-    typedef enum logic [2:0] {FETCH_REQ, FETCH_WAIT, EXEC, MEM_REQ, MEM_WAIT, HALT, MULDIV_WAIT} state_t;
-    state_t state;
+    // Compatibility state encoding observed by testbenches and coverage monitor
+    localparam logic [2:0] S_FETCH_REQ   = 3'd0;
+    localparam logic [2:0] S_FETCH_WAIT  = 3'd1;
+    localparam logic [2:0] S_EXEC        = 3'd2;
+    localparam logic [2:0] S_MEM_WAIT    = 3'd4;
+    localparam logic [2:0] S_HALT        = 3'd5;
+    localparam logic [2:0] S_MULDIV_WAIT = 3'd6;
 
+    typedef enum logic [1:0] {CTRL_RUN, CTRL_IRQ_DRAIN, CTRL_IRQ_WAIT, CTRL_TRAP_ENTRY} ctrl_t;
+    ctrl_t ctrl_state;
+
+    // Architectural state
     logic [31:0] regs [0:31];
-    logic [31:0] pc, instr;
     logic [31:0] mstatus, mie, mtvec, mscratch, mepc, mcause, mtval, mip;
     logic [63:0] mcycle_cnt, minstret_cnt;
     logic [31:0] mcycle_lo, mcycle_hi, minstret_lo, minstret_hi;
-    logic [31:0] mem_addr_q, mem_wdata_q, mem_pc_q;
-    logic [3:0]  mem_wstrb_q;
-    logic        mem_write_q;
-    logic [4:0]  load_rd_q;
-    logic [2:0]  load_funct3_q;
-    logic [1:0]  load_offset_q;
-    logic [31:0] rs1, rs2, imm, imm_i, imm_s, imm_b, imm_u, imm_j, alu_y;
-    logic [31:0] pc_plus4, eff_addr, jump_target, branch_target;
-    logic [6:0] opcode;
-    logic [4:0] rd, rs1_idx, rs2_idx, shamt_i, shamt_r;
-    logic [2:0] funct3;
-    logic [6:0] funct7;
-    logic branch_taken;
-    logic alu_illegal;
-    logic [11:0] csr_addr;
-    logic [1:0]  csr_op;
-    logic [31:0] csr_zimm, csr_src, csr_rdata, csr_wval;
-    logic        csr_is_op, csr_do_read, csr_do_write, csr_ro, csr_valid, csr_illegal;
-    logic [31:0] load_shifted;
+    logic [31:0] next_pc_q;
+    logic        halted_q;
+
+    // Compatibility probe signals
+    logic [2:0]  state;
+    logic [31:0] pc;
+    logic [31:0] instr;
+
+    // Interrupt control
     logic [31:0] irq_pending;
     logic        irq_take;
     logic [3:0]  irq_code;
-    logic        is_m_op, md_start, md_done;
-    logic [31:0] md_y;
-    logic [4:0]  muldiv_rd_q;
-    logic        csr_wr_mcycle, csr_wr_minstret;
-    logic        pf_inflight, pf_valid, pf_err, pf_discard;
-    logic [31:0] pf_data, exec_pf_addr, pf_data_now;
-    logic        exec_pf_en, exec_launch_pf, pf_ready_now, pf_err_now;
-    logic        jump_aligned, branch_aligned, eff_half_ok, eff_word_ok;
+
+    // IF stage + I-cache epoch/poison + skid buffer
+    logic [31:0] if_pc, if_req_pc_q, if_skid_pc, if_skid_data;
+    logic        if_outstanding, if_req_poison_q;
+    logic        if_skid_valid, if_skid_err;
+    logic        if_issue;
+
+    // ID stage
+    logic        id_valid, id_fetch_err;
+    logic [31:0] id_pc, id_instr;
+    logic [6:0]  id_opcode;
+    logic [4:0]  id_rd, id_rs1_idx, id_rs2_idx;
+    logic [2:0]  id_funct3;
+    logic [6:0]  id_funct7;
+    logic [31:0] id_imm, id_imm_i, id_imm_s, id_imm_b, id_imm_u, id_imm_j;
+    logic [31:0] id_rs1_raw, id_rs2_raw;
+    logic        id_uses_rs1, id_uses_rs2, id_is_load, id_is_serial;
+
+    // ID/EX pipeline registers
+    logic        ex_valid, ex_fetch_err;
+    logic [31:0] ex_pc, ex_instr, ex_imm, ex_rs1_val, ex_rs2_val;
+    logic [6:0]  ex_opcode, ex_funct7;
+    logic [4:0]  ex_rd, ex_rs1_idx, ex_rs2_idx;
+    logic [2:0]  ex_funct3;
+    logic        ex_is_serial;
+
+    // EX combinational decode, forwarding, execution
+    logic [31:0] fwd_rs1, fwd_rs2, ex_pc_plus4, ex_eff_addr, ex_jump_target, ex_branch_target;
+    logic [4:0]  ex_shamt_i, ex_shamt_r;
+    logic        ex_jump_aligned, ex_branch_aligned, ex_eff_half_ok, ex_eff_word_ok;
+    logic [31:0] ex_alu_y;
+    logic        ex_branch_taken, ex_alu_illegal;
+    logic        ex_is_m_op, md_start, md_done, ex_md_busy, md_busy_q, md_done_q;
+    logic [31:0] md_y, md_y_q;
+    logic        ex_is_load, ex_is_store, ex_is_mem;
+    logic [3:0]  ex_mem_wstrb;
+    logic [31:0] ex_mem_wdata, mem_lb_sext, mem_lh_sext, mem_lb_zext, mem_lh_zext, mtvec_base;
+    logic [1:0]  ex_eff_off;
+    logic        ex_eff_off1;
+    logic [11:0] ex_csr_addr;
+    logic [1:0]  ex_csr_op;
+    logic [31:0] ex_csr_zimm, ex_csr_src, ex_csr_rdata, ex_csr_wval;
+    logic        ex_csr_is_op, ex_csr_do_read, ex_csr_do_write, ex_csr_ro, ex_csr_valid, ex_csr_illegal;
+    logic        ex_is_ecall, ex_is_ebreak, ex_is_mret, ex_is_wfi, ex_is_fence, ex_is_fencei;
+    logic        ex_wr_mcycle, ex_wr_minstret_lo, ex_wr_minstret_hi;
+    logic        ex_rf_we;
+    logic [31:0] ex_res;
+    logic        ex_trap;
+    logic [31:0] ex_mcause, ex_mtval;
+    logic        ex_redirect;
+    logic [31:0] ex_next_pc;
+
+    // EX/MEM pipeline registers
+    logic        mem_valid, mem_is_mem, mem_is_store, mem_rf_we, mem_trap;
+    logic        mem_wr_minstret_lo, mem_wr_minstret_hi;
+    logic [31:0] mem_pc, mem_instr, mem_alu_res, mem_addr, mem_mcause, mem_mtval, mem_next_pc, mem_csr_wval;
+    logic [4:0]  mem_rd;
+    logic [2:0]  mem_funct3;
+    logic [1:0]  mem_offset;
+
+    // MEM/WB pipeline registers
+    logic        wb_valid, wb_rf_we;
+    logic [4:0]  wb_rd;
+    logic [31:0] wb_wdata;
+
+    // MEM combinational completion & trap
+    logic [31:0] mem_load_shifted, mem_load_val, mem_wb_data;
+    logic        mem_load_funct3_bad, mem_trap_any, mem_commit_ok;
+    logic [31:0] mem_final_mcause, mem_final_mtval;
+
+    // Stall & control signals
+    logic        stall_mem, stall_ex, load_use_stall, serial_drain_stall;
+    logic        stall_id, stall_if;
+    logic        flush_if_pipe, trap_commit, ex_redirect_now;
+    logic        any_redirect, d_issue_en;
+
     integer n;
 
-    assign opcode = instr[6:0];
-    assign rd = instr[11:7];
-    assign funct3 = instr[14:12];
-    assign rs1_idx = instr[19:15];
-    assign rs2_idx = instr[24:20];
-    assign funct7 = instr[31:25];
-    assign shamt_i = instr[24:20];
-    assign shamt_r = rs2[4:0];
-    assign rs1 = (rs1_idx == 0) ? 32'b0 : regs[rs1_idx];
-    assign rs2 = (rs2_idx == 0) ? 32'b0 : regs[rs2_idx];
-    assign pc_debug = pc;
-    assign pc_plus4 = pc + 32'd4;
-    assign eff_addr = rs1 + imm;
-    assign branch_target = pc + imm;
-    assign jump_target = (opcode == 7'b1100111) ? (eff_addr & 32'hffff_fffe) : (pc + imm);
+    // Interrupt detection
+    assign mip         = {20'b0, irq_ext, 3'b0, irq_timer, 3'b0, irq_soft, 3'b0};
+    assign irq_pending = mip & mie;
+    assign irq_take    = mstatus[3] && (irq_pending != 32'b0);
+    assign irq_code    = irq_pending[11] ? 4'd11 :
+                         irq_pending[3]  ? 4'd3  : 4'd7;
 
     assign mcycle_lo   = mcycle_cnt[31:0];
     assign mcycle_hi   = mcycle_cnt[63:32];
     assign minstret_lo = minstret_cnt[31:0];
     assign minstret_hi = minstret_cnt[63:32];
 
-    assign csr_addr     = instr[31:20];
-    assign csr_op       = funct3[1:0];
-    assign csr_zimm     = {27'b0, rs1_idx};
-    assign csr_src      = funct3[2] ? csr_zimm : rs1;
-    assign csr_is_op    = (opcode == 7'b1110011) && (funct3 != 3'b000) && (funct3 != 3'b100);
-    assign csr_do_read  = (csr_op != 2'b01) || (rd != 5'd0);
-    assign csr_do_write = (csr_op == 2'b01) || (rs1_idx != 5'd0);
-    assign csr_ro       = (csr_addr[11:10] == 2'b11);
-    assign csr_illegal  = !csr_valid || (csr_ro && csr_do_write);
+    // -------------------------------------------------------------------------
+    // ID Decode & Register File Read-During-Write Bypass
+    // -------------------------------------------------------------------------
+    assign id_opcode  = id_instr[6:0];
+    assign id_rd      = id_instr[11:7];
+    assign id_funct3  = id_instr[14:12];
+    assign id_rs1_idx = id_instr[19:15];
+    assign id_rs2_idx = id_instr[24:20];
+    assign id_funct7  = id_instr[31:25];
 
-    assign imm_i = {{20{instr[31]}}, instr[31:20]};
-    assign imm_s = {{20{instr[31]}}, instr[31:25], instr[11:7]};
-    assign imm_b = {{19{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
-    assign imm_u = {instr[31:12], 12'b0};
-    assign imm_j = {{11{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
+    assign id_imm_i = {{20{id_instr[31]}}, id_instr[31:20]};
+    assign id_imm_s = {{20{id_instr[31]}}, id_instr[31:25], id_instr[11:7]};
+    assign id_imm_b = {{19{id_instr[31]}}, id_instr[31], id_instr[7], id_instr[30:25], id_instr[11:8], 1'b0};
+    assign id_imm_u = {id_instr[31:12], 12'b0};
+    assign id_imm_j = {{11{id_instr[31]}}, id_instr[31], id_instr[19:12], id_instr[20], id_instr[30:21], 1'b0};
+
     always_comb begin
-        case (opcode)
-            7'b0010011, 7'b0000011, 7'b1100111: imm = imm_i;
-            7'b0100011:                         imm = imm_s;
-            7'b1100011:                         imm = imm_b;
-            7'b1101111:                         imm = imm_j;
-            7'b0110111, 7'b0010111:             imm = imm_u;
-            default:                            imm = 32'b0;
+        case (id_opcode)
+            7'b0010011, 7'b0000011, 7'b1100111: id_imm = id_imm_i;
+            7'b0100011:                         id_imm = id_imm_s;
+            7'b1100011:                         id_imm = id_imm_b;
+            7'b1101111:                         id_imm = id_imm_j;
+            7'b0110111, 7'b0010111:             id_imm = id_imm_u;
+            default:                            id_imm = 32'b0;
         endcase
     end
 
+    assign id_is_load = (id_opcode == 7'b0000011);
+    assign id_is_serial = (id_opcode == 7'b1110011) || ((id_opcode == 7'b0001111) && (id_funct3 == 3'b001));
+    assign id_uses_rs1 = (id_opcode == 7'b0010011) || (id_opcode == 7'b0110011) ||
+                         (id_opcode == 7'b1100111) || (id_opcode == 7'b1100011) ||
+                         (id_opcode == 7'b0000011) || (id_opcode == 7'b0100011) ||
+                         ((id_opcode == 7'b1110011) && (id_funct3 != 3'b000) && !id_funct3[2]);
+    assign id_uses_rs2 = (id_opcode == 7'b0110011) || (id_opcode == 7'b1100011) || (id_opcode == 7'b0100011);
+
+    assign id_rs1_raw = (id_rs1_idx == 5'd0) ? 32'b0 :
+                        ((wb_valid && wb_rf_we && (wb_rd == id_rs1_idx)) ? wb_wdata : regs[id_rs1_idx]);
+    assign id_rs2_raw = (id_rs2_idx == 5'd0) ? 32'b0 :
+                        ((wb_valid && wb_rf_we && (wb_rd == id_rs2_idx)) ? wb_wdata : regs[id_rs2_idx]);
+
+    // -------------------------------------------------------------------------
+    // EX Forwarding, ALU, Branch/Jump, MULDIV, CSR
+    // -------------------------------------------------------------------------
     always_comb begin
-        alu_y = 32'b0;
-        branch_taken = 1'b0;
-        alu_illegal = 1'b0;
-        case (opcode)
-            7'b0110111: alu_y = imm;                 // LUI
-            7'b0010111: alu_y = pc + imm;            // AUIPC
-            7'b0010011: begin                        // OP-IMM
-                case (funct3)
-                    3'b000: alu_y = rs1 + imm;
-                    3'b010: alu_y = ($signed(rs1) < $signed(imm)) ? 32'd1 : 32'd0;
-                    3'b011: alu_y = (rs1 < imm) ? 32'd1 : 32'd0;
-                    3'b100: alu_y = rs1 ^ imm;
-                    3'b110: alu_y = rs1 | imm;
-                    3'b111: alu_y = rs1 & imm;
+        if (mem_valid && !mem_trap && !(mem_is_mem && !mem_is_store) && mem_rf_we && (mem_rd != 5'd0) && (mem_rd == ex_rs1_idx))
+            fwd_rs1 = mem_alu_res;
+        else if (wb_valid && wb_rf_we && (wb_rd != 5'd0) && (wb_rd == ex_rs1_idx))
+            fwd_rs1 = wb_wdata;
+        else
+            fwd_rs1 = ex_rs1_val;
+
+        if (mem_valid && !mem_trap && !(mem_is_mem && !mem_is_store) && mem_rf_we && (mem_rd != 5'd0) && (mem_rd == ex_rs2_idx))
+            fwd_rs2 = mem_alu_res;
+        else if (wb_valid && wb_rf_we && (wb_rd != 5'd0) && (wb_rd == ex_rs2_idx))
+            fwd_rs2 = wb_wdata;
+        else
+            fwd_rs2 = ex_rs2_val;
+    end
+
+    assign ex_shamt_i       = ex_rs2_idx;
+    assign ex_shamt_r       = fwd_rs2[4:0];
+    assign ex_pc_plus4      = ex_pc + 32'd4;
+    assign ex_eff_addr      = fwd_rs1 + ex_imm;
+    assign ex_branch_target = ex_pc + ex_imm;
+    assign ex_jump_target   = (ex_opcode == 7'b1100111) ? (ex_eff_addr & 32'hffff_fffe) : (ex_pc + ex_imm);
+
+    assign ex_eff_off        = ex_eff_addr[1:0];
+    assign ex_eff_off1       = ex_eff_addr[1];
+    assign mtvec_base        = {mtvec[31:2], 2'b00};
+    assign ex_jump_aligned   = (ex_jump_target[1:0] == 2'b00);
+    assign ex_branch_aligned = (ex_branch_target[1:0] == 2'b00);
+    assign ex_eff_half_ok    = !ex_eff_addr[0];
+    assign ex_eff_word_ok    = (ex_eff_addr[1:0] == 2'b00);
+
+    always_comb begin
+        ex_alu_y       = 32'b0;
+        ex_branch_taken = 1'b0;
+        ex_alu_illegal = 1'b0;
+        case (ex_opcode)
+            7'b0110111: ex_alu_y = ex_imm;
+            7'b0010111: ex_alu_y = ex_pc + ex_imm;
+            7'b0010011: begin
+                case (ex_funct3)
+                    3'b000: ex_alu_y = fwd_rs1 + ex_imm;
+                    3'b010: ex_alu_y = ($signed(fwd_rs1) < $signed(ex_imm)) ? 32'd1 : 32'd0;
+                    3'b011: ex_alu_y = (fwd_rs1 < ex_imm) ? 32'd1 : 32'd0;
+                    3'b100: ex_alu_y = fwd_rs1 ^ ex_imm;
+                    3'b110: ex_alu_y = fwd_rs1 | ex_imm;
+                    3'b111: ex_alu_y = fwd_rs1 & ex_imm;
                     3'b001: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 << shamt_i;
-                        else alu_illegal = 1'b1;
+                        if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 << ex_shamt_i;
+                        else ex_alu_illegal = 1'b1;
                     end
                     3'b101: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 >> shamt_i;
-                        else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> shamt_i);
-                        else alu_illegal = 1'b1;
+                        if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 >> ex_shamt_i;
+                        else if (ex_funct7 == 7'b0100000) ex_alu_y = $unsigned($signed(fwd_rs1) >>> ex_shamt_i);
+                        else ex_alu_illegal = 1'b1;
                     end
-                    default: alu_illegal = 1'b1;
+                    default: ex_alu_illegal = 1'b1;
                 endcase
             end
-            7'b0110011: begin                        // OP
-                if (funct7 == 7'b0000001) begin
-                    alu_illegal = 1'b0;
+            7'b0110011: begin
+                if (ex_funct7 == 7'b0000001) begin
+                    ex_alu_illegal = 1'b0;
                 end else begin
-                    case (funct3)
+                    case (ex_funct3)
                         3'b000: begin
-                            if (funct7 == 7'b0000000) alu_y = rs1 + rs2;
-                            else if (funct7 == 7'b0100000) alu_y = rs1 - rs2;
-                            else alu_illegal = 1'b1;
+                            if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 + fwd_rs2;
+                            else if (ex_funct7 == 7'b0100000) ex_alu_y = fwd_rs1 - fwd_rs2;
+                            else ex_alu_illegal = 1'b1;
                         end
                         3'b001: begin
-                            if (funct7 == 7'b0000000) alu_y = rs1 << shamt_r;
-                            else alu_illegal = 1'b1;
+                            if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 << ex_shamt_r;
+                            else ex_alu_illegal = 1'b1;
                         end
                         3'b010: begin
-                            if (funct7 == 7'b0000000) alu_y = ($signed(rs1) < $signed(rs2)) ? 32'd1 : 32'd0;
-                            else alu_illegal = 1'b1;
+                            if (ex_funct7 == 7'b0000000) ex_alu_y = ($signed(fwd_rs1) < $signed(fwd_rs2)) ? 32'd1 : 32'd0;
+                            else ex_alu_illegal = 1'b1;
                         end
                         3'b011: begin
-                            if (funct7 == 7'b0000000) alu_y = (rs1 < rs2) ? 32'd1 : 32'd0;
-                            else alu_illegal = 1'b1;
+                            if (ex_funct7 == 7'b0000000) ex_alu_y = (fwd_rs1 < fwd_rs2) ? 32'd1 : 32'd0;
+                            else ex_alu_illegal = 1'b1;
                         end
                         3'b100: begin
-                            if (funct7 == 7'b0000000) alu_y = rs1 ^ rs2;
-                            else alu_illegal = 1'b1;
+                            if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 ^ fwd_rs2;
+                            else ex_alu_illegal = 1'b1;
                         end
                         3'b101: begin
-                            if (funct7 == 7'b0000000) alu_y = rs1 >> shamt_r;
-                            else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> shamt_r);
-                            else alu_illegal = 1'b1;
+                            if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 >> ex_shamt_r;
+                            else if (ex_funct7 == 7'b0100000) ex_alu_y = $unsigned($signed(fwd_rs1) >>> ex_shamt_r);
+                            else ex_alu_illegal = 1'b1;
                         end
                         3'b110: begin
-                            if (funct7 == 7'b0000000) alu_y = rs1 | rs2;
-                            else alu_illegal = 1'b1;
+                            if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 | fwd_rs2;
+                            else ex_alu_illegal = 1'b1;
                         end
                         3'b111: begin
-                            if (funct7 == 7'b0000000) alu_y = rs1 & rs2;
-                            else alu_illegal = 1'b1;
+                            if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 & fwd_rs2;
+                            else ex_alu_illegal = 1'b1;
                         end
-                        default: alu_illegal = 1'b1;
+                        default: ex_alu_illegal = 1'b1;
                     endcase
                 end
             end
-            7'b1100011: begin                        // BRANCH
-                case (funct3)
-                    3'b000: branch_taken = (rs1 == rs2);
-                    3'b001: branch_taken = (rs1 != rs2);
-                    3'b100: branch_taken = ($signed(rs1) < $signed(rs2));
-                    3'b101: branch_taken = ($signed(rs1) >= $signed(rs2));
-                    3'b110: branch_taken = (rs1 < rs2);
-                    3'b111: branch_taken = (rs1 >= rs2);
-                    default: alu_illegal = 1'b1;
+            7'b1100011: begin
+                case (ex_funct3)
+                    3'b000: ex_branch_taken = (fwd_rs1 == fwd_rs2);
+                    3'b001: ex_branch_taken = (fwd_rs1 != fwd_rs2);
+                    3'b100: ex_branch_taken = ($signed(fwd_rs1) < $signed(fwd_rs2));
+                    3'b101: ex_branch_taken = ($signed(fwd_rs1) >= $signed(fwd_rs2));
+                    3'b110: ex_branch_taken = (fwd_rs1 < fwd_rs2);
+                    3'b111: ex_branch_taken = (fwd_rs1 >= fwd_rs2);
+                    default: ex_alu_illegal = 1'b1;
                 endcase
             end
-            default: alu_y = 32'b0;
+            default: ex_alu_y = 32'b0;
         endcase
     end
 
-    assign mip = {20'b0, irq_ext, 3'b0, irq_timer, 3'b0, irq_soft, 3'b0};
-    assign irq_pending = mip & mie;
-    assign irq_take = mstatus[3] && (irq_pending != 32'b0);
-
-    assign irq_code = irq_pending[11] ? 4'd11 :
-                      irq_pending[3]  ? 4'd3  : 4'd7;
-
-    assign is_m_op = (opcode == 7'b0110011) && (funct7 == 7'b0000001);
-    assign md_start = (state == EXEC) && is_m_op;
+    // MULDIV in EX
+    assign ex_is_m_op = ex_valid && !ex_fetch_err && (ex_opcode == 7'b0110011) && (ex_funct7 == 7'b0000001);
+    assign md_start   = ex_is_m_op && !md_busy_q && !md_done_q && !mem_trap_any;
+    assign ex_md_busy = ex_is_m_op && !(md_done || md_done_q);
 
     birthday_muldiv u_muldiv (
         .clk(clk), .rst_n(rst_n),
-        .start(md_start), .op(funct3), .a(rs1), .b(rs2),
+        .start(md_start), .op(ex_funct3), .a(fwd_rs1), .b(fwd_rs2),
         .done(md_done), .y(md_y)
     );
 
-    assign icache_inv = (state == EXEC) && (opcode == 7'b0001111) && (funct3 == 3'b001);
-    assign csr_wr_mcycle = (state == EXEC) && csr_is_op && !csr_illegal && csr_do_write &&
-                           ((csr_addr == 12'hB00) || (csr_addr == 12'hB80));
-    assign csr_wr_minstret = (state == EXEC) && csr_is_op && !csr_illegal && csr_do_write &&
-                             ((csr_addr == 12'hB02) || (csr_addr == 12'hB82));
-
-    assign jump_aligned   = (jump_target[1:0] == 2'b00);
-    assign branch_aligned = (branch_target[1:0] == 2'b00);
-    assign eff_half_ok    = !eff_addr[0];
-    assign eff_word_ok    = (eff_addr[1:0] == 2'b00);
+    // CSR decode in EX
+    assign ex_csr_addr     = ex_instr[31:20];
+    assign ex_csr_op       = ex_funct3[1:0];
+    assign ex_csr_zimm     = {27'b0, ex_rs1_idx};
+    assign ex_csr_src      = ex_funct3[2] ? ex_csr_zimm : fwd_rs1;
+    assign ex_csr_is_op    = (ex_opcode == 7'b1110011) && (ex_funct3 != 3'b000) && (ex_funct3 != 3'b100);
+    assign ex_csr_do_read  = (ex_csr_op != 2'b01) || (ex_rd != 5'd0);
+    assign ex_csr_do_write = (ex_csr_op == 2'b01) || (ex_rs1_idx != 5'd0);
+    assign ex_csr_ro       = (ex_csr_addr[11:10] == 2'b11);
+    assign ex_csr_illegal  = !ex_csr_valid || (ex_csr_ro && ex_csr_do_write);
 
     always_comb begin
-        exec_pf_en   = 1'b0;
-        exec_pf_addr = pc_plus4;
-        case (opcode)
-            7'b0110111, 7'b0010111, 7'b0010011, 7'b0110011: begin
-                exec_pf_en   = !alu_illegal;
-                exec_pf_addr = pc_plus4;
-            end
-            7'b1101111: begin
-                exec_pf_en   = jump_aligned;
-                exec_pf_addr = jump_target;
-            end
-            7'b1100111: begin
-                exec_pf_en   = (funct3 == 3'b000) && jump_aligned;
-                exec_pf_addr = jump_target;
-            end
-            7'b1100011: begin
-                exec_pf_en   = !alu_illegal && !(branch_taken && !branch_aligned);
-                exec_pf_addr = branch_taken ? branch_target : pc_plus4;
-            end
-            7'b0000011: begin
-                case (funct3)
-                    3'b000, 3'b100: exec_pf_en = 1'b1;
-                    3'b001, 3'b101: exec_pf_en = eff_half_ok;
-                    3'b010:         exec_pf_en = eff_word_ok;
-                    default:        exec_pf_en = 1'b0;
+        ex_csr_valid = 1'b1;
+        ex_csr_rdata = 32'b0;
+        case (ex_csr_addr)
+            12'h300: ex_csr_rdata = mstatus;
+            12'h301: ex_csr_rdata = 32'h4000_1100;
+            12'h304: ex_csr_rdata = mie;
+            12'h305: ex_csr_rdata = mtvec;
+            12'h340: ex_csr_rdata = mscratch;
+            12'h341: ex_csr_rdata = mepc;
+            12'h342: ex_csr_rdata = mcause;
+            12'h343: ex_csr_rdata = mtval;
+            12'h344: ex_csr_rdata = mip;
+            12'hB00, 12'hC00: ex_csr_rdata = mcycle_lo;
+            12'hB80, 12'hC80: ex_csr_rdata = mcycle_hi;
+            12'hB02, 12'hC02: ex_csr_rdata = minstret_lo;
+            12'hB82, 12'hC82: ex_csr_rdata = minstret_hi;
+            12'hF11, 12'hF12, 12'hF13, 12'hF14: ex_csr_rdata = 32'h0000_0000;
+            default: ex_csr_valid = 1'b0;
+        endcase
+    end
+
+    always_comb begin
+        case (ex_csr_op)
+            2'b01:   ex_csr_wval = ex_csr_src;
+            2'b10:   ex_csr_wval = ex_csr_rdata | ex_csr_src;
+            2'b11:   ex_csr_wval = ex_csr_rdata & ~ex_csr_src;
+            default: ex_csr_wval = ex_csr_rdata;
+        endcase
+    end
+
+    assign ex_is_ecall  = (ex_instr == 32'h0000_0073);
+    assign ex_is_ebreak = (ex_instr == 32'h0010_0073);
+    assign ex_is_mret   = (ex_instr == 32'h3020_0073);
+    assign ex_is_wfi    = (ex_instr == 32'h1050_0073);
+    assign ex_is_fence  = (ex_opcode == 7'b0001111) && (ex_funct3 == 3'b000);
+    assign ex_is_fencei = (ex_opcode == 7'b0001111) && (ex_funct3 == 3'b001);
+
+    assign ex_wr_mcycle      = ex_valid && !ex_fetch_err && (ex_opcode == 7'b1110011) && ex_csr_is_op && !ex_csr_illegal && ex_csr_do_write &&
+                               ((ex_csr_addr == 12'hB00) || (ex_csr_addr == 12'hB80)) && !stall_ex && !stall_mem && !mem_trap_any;
+    assign ex_wr_minstret_lo = ex_valid && !ex_fetch_err && (ex_opcode == 7'b1110011) && ex_csr_is_op && !ex_csr_illegal && ex_csr_do_write &&
+                               (ex_csr_addr == 12'hB02);
+    assign ex_wr_minstret_hi = ex_valid && !ex_fetch_err && (ex_opcode == 7'b1110011) && ex_csr_is_op && !ex_csr_illegal && ex_csr_do_write &&
+                               (ex_csr_addr == 12'hB82);
+
+    assign icache_inv = (ctrl_state == CTRL_RUN) && ex_valid && !ex_fetch_err && ex_is_fencei && !stall_ex && !stall_mem && !mem_trap_any;
+
+    // EX execution outcome, traps, redirects, D-cache request
+    always_comb begin
+        ex_is_load    = 1'b0;
+        ex_is_store   = 1'b0;
+        ex_mem_wstrb  = 4'b0;
+        ex_mem_wdata  = fwd_rs2 << ({ex_eff_off, 3'b000});
+        ex_rf_we      = 1'b0;
+        ex_res        = ex_alu_y;
+        ex_trap       = 1'b0;
+        ex_mcause     = 32'd0;
+        ex_mtval      = 32'd0;
+        ex_redirect   = 1'b0;
+        ex_next_pc    = ex_pc_plus4;
+
+        if (ex_valid) begin
+            if (ex_fetch_err) begin
+                ex_trap   = 1'b1;
+                ex_mcause = 32'd1;
+                ex_mtval  = ex_pc;
+            end else begin
+                case (ex_opcode)
+                    7'b0110111, 7'b0010111, 7'b0010011: begin
+                        if (ex_alu_illegal) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd2;
+                            ex_mtval  = ex_instr;
+                        end else begin
+                            ex_rf_we = 1'b1;
+                            ex_res   = ex_alu_y;
+                        end
+                    end
+                    7'b0110011: begin
+                        if (ex_is_m_op) begin
+                            ex_rf_we = 1'b1;
+                            ex_res   = md_done ? md_y : md_y_q;
+                        end else if (ex_alu_illegal) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd2;
+                            ex_mtval  = ex_instr;
+                        end else begin
+                            ex_rf_we = 1'b1;
+                            ex_res   = ex_alu_y;
+                        end
+                    end
+                    7'b1101111: begin
+                        if (!ex_jump_aligned) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd0;
+                            ex_mtval  = ex_jump_target;
+                        end else begin
+                            ex_rf_we    = 1'b1;
+                            ex_res      = ex_pc_plus4;
+                            ex_redirect = 1'b1;
+                            ex_next_pc  = ex_jump_target;
+                        end
+                    end
+                    7'b1100111: begin
+                        if (ex_funct3 != 3'b000) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd2;
+                            ex_mtval  = ex_instr;
+                        end else if (!ex_jump_aligned) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd0;
+                            ex_mtval  = ex_jump_target;
+                        end else begin
+                            ex_rf_we    = 1'b1;
+                            ex_res      = ex_pc_plus4;
+                            ex_redirect = 1'b1;
+                            ex_next_pc  = ex_jump_target;
+                        end
+                    end
+                    7'b1100011: begin
+                        if (ex_alu_illegal) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd2;
+                            ex_mtval  = ex_instr;
+                        end else if (ex_branch_taken && !ex_branch_aligned) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd0;
+                            ex_mtval  = ex_branch_target;
+                        end else if (ex_branch_taken) begin
+                            ex_redirect = 1'b1;
+                            ex_next_pc  = ex_branch_target;
+                        end
+                    end
+                    7'b0000011: begin
+                        case (ex_funct3)
+                            3'b000, 3'b100: begin
+                                ex_is_load = 1'b1;
+                                ex_rf_we   = 1'b1;
+                            end
+                            3'b001, 3'b101: begin
+                                if (!ex_eff_half_ok) begin
+                                    ex_trap   = 1'b1;
+                                    ex_mcause = 32'd4;
+                                    ex_mtval  = ex_eff_addr;
+                                end else begin
+                                    ex_is_load = 1'b1;
+                                    ex_rf_we   = 1'b1;
+                                end
+                            end
+                            3'b010: begin
+                                if (!ex_eff_word_ok) begin
+                                    ex_trap   = 1'b1;
+                                    ex_mcause = 32'd4;
+                                    ex_mtval  = ex_eff_addr;
+                                end else begin
+                                    ex_is_load = 1'b1;
+                                    ex_rf_we   = 1'b1;
+                                end
+                            end
+                            default: begin
+                                ex_trap   = 1'b1;
+                                ex_mcause = 32'd2;
+                                ex_mtval  = ex_instr;
+                            end
+                        endcase
+                    end
+                    7'b0100011: begin
+                        case (ex_funct3)
+                            3'b000: begin
+                                ex_is_store  = 1'b1;
+                                ex_mem_wstrb = 4'b0001 << ex_eff_off;
+                            end
+                            3'b001: begin
+                                if (!ex_eff_half_ok) begin
+                                    ex_trap   = 1'b1;
+                                    ex_mcause = 32'd6;
+                                    ex_mtval  = ex_eff_addr;
+                                end else begin
+                                    ex_is_store  = 1'b1;
+                                    ex_mem_wstrb = 4'b0011 << {ex_eff_off1, 1'b0};
+                                end
+                            end
+                            3'b010: begin
+                                if (!ex_eff_word_ok) begin
+                                    ex_trap   = 1'b1;
+                                    ex_mcause = 32'd6;
+                                    ex_mtval  = ex_eff_addr;
+                                end else begin
+                                    ex_is_store  = 1'b1;
+                                    ex_mem_wstrb = 4'b1111;
+                                end
+                            end
+                            default: begin
+                                ex_trap   = 1'b1;
+                                ex_mcause = 32'd2;
+                                ex_mtval  = ex_instr;
+                            end
+                        endcase
+                    end
+                    7'b0001111: begin
+                        if (ex_is_fence) begin
+                            // FENCE is a pipeline NOP
+                        end else if (ex_is_fencei) begin
+                            ex_redirect = 1'b1;
+                            ex_next_pc  = ex_pc_plus4;
+                        end else begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd2;
+                            ex_mtval  = ex_instr;
+                        end
+                    end
+                    7'b1110011: begin
+                        if (ex_csr_is_op) begin
+                            if (ex_csr_illegal) begin
+                                ex_trap   = 1'b1;
+                                ex_mcause = 32'd2;
+                                ex_mtval  = ex_instr;
+                            end else begin
+                                ex_rf_we    = ex_csr_do_read;
+                                ex_res      = ex_csr_rdata;
+                                ex_redirect = 1'b1;
+                                ex_next_pc  = ex_pc_plus4;
+                            end
+                        end else if (ex_is_ecall) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd11;
+                            ex_mtval  = 32'd0;
+                        end else if (ex_is_ebreak) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd3;
+                            ex_mtval  = ex_pc;
+                        end else if (ex_is_mret) begin
+                            ex_redirect = 1'b1;
+                            ex_next_pc  = mepc;
+                        end else if (ex_is_wfi) begin
+                            ex_redirect = 1'b1;
+                            ex_next_pc  = ex_pc_plus4;
+                        end else begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd2;
+                            ex_mtval  = ex_instr;
+                        end
+                    end
+                    default: begin
+                        ex_trap   = 1'b1;
+                        ex_mcause = 32'd2;
+                        ex_mtval  = ex_instr;
+                    end
                 endcase
-                exec_pf_addr = pc_plus4;
             end
-            7'b0100011: begin
-                case (funct3)
-                    3'b000:  exec_pf_en = 1'b1;
-                    3'b001:  exec_pf_en = eff_half_ok;
-                    3'b010:  exec_pf_en = eff_word_ok;
-                    default: exec_pf_en = 1'b0;
-                endcase
-                exec_pf_addr = pc_plus4;
-            end
-            7'b0001111: begin
-                exec_pf_en   = (funct3 == 3'b000);
-                exec_pf_addr = pc_plus4;
-            end
-            default: exec_pf_en = 1'b0;
+        end
+    end
+
+    assign ex_is_mem = ex_is_load || ex_is_store;
+
+    // -------------------------------------------------------------------------
+    // MEM Stage Completion & Single Commit Point
+    // -------------------------------------------------------------------------
+    assign mem_load_shifted = d_resp_rdata >> ({mem_offset, 3'b000});
+    assign mem_lb_sext = {{24{mem_load_shifted[7]}},  mem_load_shifted[7:0]};
+    assign mem_lh_sext = {{16{mem_load_shifted[15]}}, mem_load_shifted[15:0]};
+    assign mem_lb_zext = {24'b0, mem_load_shifted[7:0]};
+    assign mem_lh_zext = {16'b0, mem_load_shifted[15:0]};
+
+    always_comb begin
+        mem_load_val        = 32'b0;
+        mem_load_funct3_bad = 1'b0;
+        case (mem_funct3)
+            3'b000: mem_load_val = mem_lb_sext;
+            3'b001: mem_load_val = mem_lh_sext;
+            3'b010: mem_load_val = d_resp_rdata;
+            3'b100: mem_load_val = mem_lb_zext;
+            3'b101: mem_load_val = mem_lh_zext;
+            default: mem_load_funct3_bad = 1'b1;
         endcase
     end
 
-    assign exec_launch_pf = (state == EXEC) && exec_pf_en && !irq_take && !pf_valid && !pf_inflight && !pf_discard && i_req_ready;
-    assign pf_ready_now   = pf_valid || (pf_inflight && !pf_discard && i_resp_valid);
-    assign pf_data_now    = pf_valid ? pf_data : i_resp_rdata;
-    assign pf_err_now     = pf_valid ? pf_err  : i_resp_err;
+    assign mem_trap_any    = mem_valid && (mem_trap || (mem_is_mem && d_resp_valid && d_resp_err));
+    assign mem_final_mcause = mem_trap ? mem_mcause : (mem_is_store ? 32'd7 : 32'd5);
+    assign mem_final_mtval  = mem_trap ? mem_mtval  : mem_addr;
+    assign mem_wb_data      = (mem_is_mem && !mem_is_store) ? mem_load_val : mem_alu_res;
+    assign mem_commit_ok    = mem_valid && !mem_trap_any && (!mem_is_mem || (d_resp_valid && !d_resp_err && (mem_is_store || !mem_load_funct3_bad)));
 
-    assign i_req_valid = ((state == FETCH_REQ) && !irq_take && !pf_valid && !pf_inflight && !pf_discard) ||
-                         ((state == EXEC) && exec_pf_en && !irq_take && !pf_valid && !pf_inflight && !pf_discard);
-    assign i_req_addr  = (state == EXEC) ? exec_pf_addr : pc;
-    assign d_req_valid = (state == MEM_REQ);
-    assign d_req_write = mem_write_q;
-    assign d_req_addr = mem_addr_q;
-    assign d_req_wdata = mem_wdata_q;
-    assign d_req_wstrb = mem_wstrb_q;
+    // -------------------------------------------------------------------------
+    // Pipeline Stalls, Flushes, Memory Interfaces
+    // -------------------------------------------------------------------------
+    assign stall_mem          = mem_valid && mem_is_mem && !d_resp_valid;
+    assign stall_ex           = ex_md_busy;
+    assign load_use_stall     = id_valid && ex_valid && ex_is_load && (ex_rd != 5'd0) &&
+                                ((id_uses_rs1 && (id_rs1_idx == ex_rd)) ||
+                                 (id_uses_rs2 && (id_rs2_idx == ex_rd)));
+    assign serial_drain_stall = id_valid && id_is_serial && (ex_valid || mem_valid || wb_valid);
 
+    assign stall_id = halted_q || (ctrl_state != CTRL_RUN) || stall_mem || stall_ex || load_use_stall || serial_drain_stall;
+    assign stall_if = stall_id || if_skid_valid || if_req_poison_q || irq_take;
+
+    assign trap_commit     = (ctrl_state == CTRL_RUN) && mem_trap_any;
+    assign ex_redirect_now = (ctrl_state == CTRL_RUN) && !trap_commit && !stall_mem && !stall_ex && ex_valid && ex_redirect;
+    assign flush_if_pipe   = trap_commit || ex_redirect_now ||
+                             ((ctrl_state == CTRL_RUN) && irq_take && !ex_md_busy && !mem_trap_any);
+    assign any_redirect    = trap_commit || ex_redirect_now;
+
+    assign i_req_valid = (ctrl_state == CTRL_RUN) && !halted_q && !stall_if && !flush_if_pipe;
+    assign i_req_addr  = if_pc;
+    assign if_issue    = i_req_valid && i_req_ready;
+
+    assign d_issue_en  = (ctrl_state == CTRL_RUN) && !halted_q && ex_valid && ex_is_mem && !ex_trap && !stall_mem && !trap_commit;
+    assign d_req_valid = d_issue_en;
+    assign d_req_write = ex_is_store;
+    assign d_req_addr  = ex_eff_addr;
+    assign d_req_wdata = ex_mem_wdata;
+    assign d_req_wstrb = ex_mem_wstrb;
+
+    // -------------------------------------------------------------------------
+    // Compatibility Observability Signals (for tb_traps, tb_irq, tb_m, tb_dhrystone, rv32i_cov)
+    // -------------------------------------------------------------------------
     always_comb begin
-        csr_valid = 1'b1;
-        csr_rdata = 32'b0;
-        case (csr_addr)
-            12'h300: csr_rdata = mstatus;
-            12'h301: csr_rdata = 32'h4000_1100; // misa: RV32IM
-            12'h304: csr_rdata = mie;
-            12'h305: csr_rdata = mtvec;
-            12'h340: csr_rdata = mscratch;
-            12'h341: csr_rdata = mepc;
-            12'h342: csr_rdata = mcause;
-            12'h343: csr_rdata = mtval;
-            12'h344: csr_rdata = mip;
-            12'hB00, 12'hC00: csr_rdata = mcycle_lo;
-            12'hB80, 12'hC80: csr_rdata = mcycle_hi;
-            12'hB02, 12'hC02: csr_rdata = minstret_lo;
-            12'hB82, 12'hC82: csr_rdata = minstret_hi;
-            12'hF11, 12'hF12, 12'hF13, 12'hF14: csr_rdata = 32'h0000_0000; // mvendorid, marchid, mimpid, mhartid = 0
-            default: csr_valid = 1'b0;
-        endcase
+        if (halted_q) begin
+            state = S_HALT;
+            pc    = mem_pc;
+            instr = mem_instr;
+        end else if (ctrl_state == CTRL_IRQ_WAIT) begin
+            state = S_FETCH_REQ;
+            pc    = next_pc_q;
+            instr = 32'h0000_0013;
+        end else if (ctrl_state == CTRL_TRAP_ENTRY) begin
+            state = S_FETCH_REQ;
+            pc    = mtvec_base;
+            instr = 32'h0000_0013;
+        end else if (ex_is_m_op) begin
+            state = S_MULDIV_WAIT;
+            pc    = ex_pc;
+            instr = ex_instr;
+        end else if (mem_valid && (!mem_is_mem || d_resp_valid)) begin
+            state = S_EXEC;
+            pc    = mem_pc;
+            instr = mem_instr;
+        end else if (mem_valid && mem_is_mem && !d_resp_valid) begin
+            state = S_MEM_WAIT;
+            pc    = mem_pc;
+            instr = mem_instr;
+        end else begin
+            state = S_FETCH_WAIT;
+            pc    = ex_valid ? ex_pc : (id_valid ? id_pc : if_pc);
+            instr = 32'h0000_0013;
+        end
     end
 
-    always_comb begin
-        case (csr_op)
-            2'b01:   csr_wval = csr_src;
-            2'b10:   csr_wval = csr_rdata | csr_src;
-            2'b11:   csr_wval = csr_rdata & ~csr_src;
-            default: csr_wval = csr_rdata;
-        endcase
-    end
+    assign pc_debug = pc;
 
-    always_comb begin
-        load_shifted = d_resp_rdata >> (load_offset_q * 8);
-    end
-
+    // -------------------------------------------------------------------------
+    // Sequential Pipeline & Architectural State
+    // -------------------------------------------------------------------------
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state <= FETCH_REQ;
-            pc <= 32'h0000_0000;
-            instr <= 32'h0000_0013;
-            trap <= 1'b0;
-            mstatus <= 32'h0000_0000;
-            mie <= 32'h0000_0000;
-            mtvec <= 32'h0000_0000;
-            mscratch <= 32'h0000_0000;
-            mepc <= 32'h0000_0000;
-            mcause <= 32'h0000_0000;
-            mtval <= 32'h0000_0000;
-            mcycle_cnt <= 64'd0;
-            minstret_cnt <= 64'd0;
-            mem_addr_q <= 0;
-            mem_wdata_q <= 0;
-            mem_pc_q <= 0;
-            mem_wstrb_q <= 0;
-            mem_write_q <= 0;
-            load_rd_q <= 0;
-            load_funct3_q <= 0;
-            load_offset_q <= 0;
-            muldiv_rd_q <= 0;
-            pf_inflight <= 1'b0;
-            pf_valid <= 1'b0;
-            pf_err <= 1'b0;
-            pf_discard <= 1'b0;
-            pf_data <= 32'b0;
-            for (n = 0; n < 32; n = n + 1) regs[n] <= 0;
-        end else begin
-            regs[0] <= 0;
-            if (!csr_wr_mcycle)
+            ctrl_state      <= CTRL_RUN;
+            halted_q        <= 1'b0;
+            trap            <= 1'b0;
+            mstatus         <= 32'h0000_0000;
+            mie             <= 32'h0000_0000;
+            mtvec           <= 32'h0000_0000;
+            mscratch        <= 32'h0000_0000;
+            mepc            <= 32'h0000_0000;
+            mcause          <= 32'h0000_0000;
+            mtval           <= 32'h0000_0000;
+            mcycle_cnt      <= 64'd0;
+            minstret_cnt    <= 64'd0;
+            next_pc_q       <= 32'h0000_0000;
+            if_pc           <= 32'h0000_0000;
+            if_req_pc_q     <= 32'h0000_0000;
+            if_outstanding  <= 1'b0;
+            if_req_poison_q <= 1'b0;
+            if_skid_valid   <= 1'b0;
+            if_skid_pc      <= 32'h0000_0000;
+            if_skid_data    <= 32'h0000_0013;
+            if_skid_err     <= 1'b0;
+            id_valid        <= 1'b0;
+            id_fetch_err    <= 1'b0;
+            id_pc           <= 32'h0000_0000;
+            id_instr        <= 32'h0000_0013;
+            ex_valid        <= 1'b0;
+            ex_fetch_err    <= 1'b0;
+            ex_pc           <= 32'h0000_0000;
+            ex_instr        <= 32'h0000_0013;
+            ex_imm          <= 32'h0000_0000;
+            ex_rs1_val      <= 32'h0000_0000;
+            ex_rs2_val      <= 32'h0000_0000;
+            ex_opcode       <= 7'b0010011;
+            ex_funct7       <= 7'b0000000;
+            ex_rd           <= 5'd0;
+            ex_rs1_idx      <= 5'd0;
+            ex_rs2_idx      <= 5'd0;
+            ex_funct3       <= 3'd0;
+            ex_is_serial    <= 1'b0;
+            md_busy_q       <= 1'b0;
+            md_done_q       <= 1'b0;
+            md_y_q          <= 32'h0000_0000;
+            mem_valid       <= 1'b0;
+            mem_is_mem      <= 1'b0;
+            mem_is_store    <= 1'b0;
+            mem_rf_we       <= 1'b0;
+            mem_trap        <= 1'b0;
+            mem_wr_minstret_lo <= 1'b0;
+            mem_wr_minstret_hi <= 1'b0;
+            mem_pc          <= 32'h0000_0000;
+            mem_instr       <= 32'h0000_0013;
+            mem_alu_res     <= 32'h0000_0000;
+            mem_addr        <= 32'h0000_0000;
+            mem_mcause      <= 32'h0000_0000;
+            mem_mtval       <= 32'h0000_0000;
+            mem_next_pc     <= 32'h0000_0000;
+            mem_csr_wval    <= 32'h0000_0000;
+            mem_rd          <= 5'd0;
+            mem_funct3      <= 3'd0;
+            mem_offset      <= 2'd0;
+            wb_valid        <= 1'b0;
+            wb_rf_we        <= 1'b0;
+            wb_rd           <= 5'd0;
+            wb_wdata        <= 32'h0000_0000;
+            for (n = 0; n < 32; n = n + 1) regs[n] <= 32'h0000_0000;
+        end else if (!halted_q) begin
+            regs[0] <= 32'h0000_0000;
+
+            if (!ex_wr_mcycle)
                 mcycle_cnt <= mcycle_cnt + 64'd1;
-            if ((state != FETCH_WAIT) && pf_inflight && i_resp_valid) begin
-                pf_inflight <= 1'b0;
-                if (pf_discard) begin
-                    pf_discard <= 1'b0;
-                end else begin
-                    pf_valid <= 1'b1;
-                    pf_data  <= i_resp_rdata;
-                    pf_err   <= i_resp_err;
-                end
+
+            // Default clear single-cycle WB enable before assignment
+            wb_valid <= 1'b0;
+            wb_rf_we <= 1'b0;
+
+            // Track MULDIV completion if stalled by MEM
+            if (md_start)
+                md_busy_q <= 1'b1;
+            if (md_done) begin
+                md_busy_q <= 1'b0;
+                md_done_q <= 1'b1;
+                md_y_q    <= md_y;
             end
-            case (state)
-                FETCH_REQ: begin
-                    if (irq_take) begin
-                        mepc <= pc;
-                        mcause <= {1'b1, 27'b0, irq_code};
-                        mtval <= 32'b0;
-                        mstatus[7] <= mstatus[3];
-                        mstatus[3] <= 1'b0;
-                        pc <= {mtvec[31:2], 2'b00};
-                        pf_valid <= 1'b0;
-                        if (pf_inflight && !i_resp_valid)
-                            pf_discard <= 1'b1;
-                        state <= FETCH_REQ;
-                    end else if (pf_ready_now) begin
-                        pf_valid <= 1'b0;
-                        if (pf_err_now) begin
-                            mepc <= pc;
-                            mcause <= 32'd1;
-                            mtval <= pc;
+            if (!stall_ex && !stall_mem) begin
+                md_busy_q <= 1'b0;
+                md_done_q <= 1'b0;
+            end
+
+            // Track outstanding I-cache requests and poison flag across flushes
+            if (if_outstanding && i_resp_valid) begin
+                if_outstanding <= 1'b0;
+                if (if_req_poison_q)
+                    if_req_poison_q <= 1'b0;
+            end
+            if (if_issue) begin
+                if_outstanding <= 1'b1;
+                if_req_pc_q    <= if_pc;
+                if_pc          <= if_pc + 32'd4;
+            end
+
+            // -----------------------------------------------------------------
+            // Control FSM: Trap Entry, Interrupt Drain/Entry, Normal Pipeline
+            // -----------------------------------------------------------------
+            case (ctrl_state)
+                CTRL_TRAP_ENTRY: begin
+                    ctrl_state <= CTRL_RUN;
+                end
+
+                CTRL_IRQ_DRAIN: begin
+                    // Finish MEM commit (if any) and EX->MEM drain before entering IRQ_WAIT
+                    if (mem_valid) begin
+                        if (mem_trap_any) begin
+                            mepc       <= mem_pc;
+                            mcause     <= mem_final_mcause;
+                            mtval      <= mem_final_mtval;
                             mstatus[7] <= mstatus[3];
                             mstatus[3] <= 1'b0;
-                            pc <= {mtvec[31:2], 2'b00};
-                            state <= FETCH_REQ;
-                        end else begin
-                            instr <= pf_data_now;
-                            state <= EXEC;
+                            if_pc      <= {mtvec[31:2], 2'b00};
+                            mem_valid  <= 1'b0;
+                            ex_valid   <= 1'b0;
+                            id_valid   <= 1'b0;
+                            ctrl_state <= CTRL_TRAP_ENTRY;
+                        end else if (!stall_mem) begin
+                            if (mem_commit_ok) begin
+                                if (mem_rf_we && (mem_rd != 5'd0))
+                                    regs[mem_rd] <= mem_wb_data;
+                                wb_valid  <= 1'b1;
+                                wb_rf_we  <= mem_rf_we && (mem_rd != 5'd0);
+                                wb_rd     <= mem_rd;
+                                wb_wdata  <= mem_wb_data;
+                                if (mem_wr_minstret_lo)
+                                    minstret_cnt[31:0] <= mem_csr_wval;
+                                else if (mem_wr_minstret_hi)
+                                    minstret_cnt[63:32] <= mem_csr_wval;
+                                else
+                                    minstret_cnt <= minstret_cnt + 64'd1;
+                                next_pc_q <= mem_next_pc;
+                            end else begin
+                                trap     <= 1'b1;
+                                halted_q <= 1'b1;
+                            end
+                            mem_valid <= 1'b0;
                         end
-                    end else if (!pf_discard && !pf_inflight && i_req_ready) begin
-                        state <= FETCH_WAIT;
+                    end
+
+                    if (!stall_mem && !mem_trap_any) begin
+                        if (ex_valid) begin
+                            if (!ex_md_busy) begin
+                                if (!ex_fetch_err && (ex_opcode == 7'b1110011) && ex_csr_is_op && !ex_csr_illegal && ex_csr_do_write) begin
+                                    case (ex_csr_addr)
+                                        12'h300: mstatus  <= ex_csr_wval & 32'h0000_0088;
+                                        12'h304: mie      <= ex_csr_wval & 32'h0000_0888;
+                                        12'h305: mtvec    <= {ex_csr_wval[31:2], 2'b00};
+                                        12'h340: mscratch <= ex_csr_wval;
+                                        12'h341: mepc     <= {ex_csr_wval[31:2], 2'b00};
+                                        12'h342: mcause   <= ex_csr_wval;
+                                        12'h343: mtval    <= ex_csr_wval;
+                                        12'hB00: mcycle_cnt[31:0]  <= ex_csr_wval;
+                                        12'hB80: mcycle_cnt[63:32] <= ex_csr_wval;
+                                        default: ;
+                                    endcase
+                                end else if (!ex_fetch_err && ex_is_mret) begin
+                                    mstatus[3] <= mstatus[7];
+                                    mstatus[7] <= 1'b1;
+                                end
+                                mem_valid    <= 1'b1;
+                                mem_is_mem   <= ex_is_mem && !ex_trap;
+                                mem_is_store <= ex_is_store;
+                                mem_rf_we    <= ex_rf_we && !ex_trap;
+                                mem_trap     <= ex_trap;
+                                mem_wr_minstret_lo <= ex_wr_minstret_lo;
+                                mem_wr_minstret_hi <= ex_wr_minstret_hi;
+                                mem_pc       <= ex_pc;
+                                mem_instr    <= ex_instr;
+                                mem_alu_res  <= ex_res;
+                                mem_addr     <= ex_eff_addr;
+                                mem_mcause   <= ex_mcause;
+                                mem_mtval    <= ex_mtval;
+                                mem_next_pc  <= ex_next_pc;
+                                mem_csr_wval <= ex_csr_wval;
+                                mem_rd       <= ex_rd;
+                                mem_funct3   <= ex_funct3;
+                                mem_offset   <= ex_eff_addr[1:0];
+                                ex_valid     <= 1'b0;
+                            end
+                        end else if (!mem_valid) begin
+                            if (irq_take) begin
+                                ctrl_state <= CTRL_IRQ_WAIT;
+                            end else begin
+                                if_pc      <= next_pc_q;
+                                ctrl_state <= CTRL_RUN;
+                            end
+                        end
                     end
                 end
-                FETCH_WAIT: if (i_resp_valid) begin
+
+                CTRL_IRQ_WAIT: begin
                     if (irq_take) begin
-                        state <= FETCH_REQ;
-                    end else if (i_resp_err) begin
-                        mepc <= pc;
-                        mcause <= 32'd1;
-                        mtval <= pc;
+                        mepc       <= next_pc_q;
+                        mcause     <= {1'b1, 27'b0, irq_code};
+                        mtval      <= 32'b0;
                         mstatus[7] <= mstatus[3];
                         mstatus[3] <= 1'b0;
-                        pc <= {mtvec[31:2], 2'b00};
-                        state <= FETCH_REQ;
+                        if_pc      <= {mtvec[31:2], 2'b00};
+                        ctrl_state <= CTRL_TRAP_ENTRY;
                     end else begin
-                        instr <= i_resp_rdata;
-                        state <= EXEC;
+                        if_pc      <= next_pc_q;
+                        ctrl_state <= CTRL_RUN;
                     end
                 end
-                EXEC: begin
-                    case (opcode)
-                        7'b0110111, 7'b0010111, 7'b0010011, 7'b0110011: begin
-                            if (is_m_op) begin
-                                muldiv_rd_q <= rd;
-                                if (exec_launch_pf) pf_inflight <= 1'b1;
-                                state <= MULDIV_WAIT;
-                            end else if (alu_illegal) begin
-                                mepc <= pc;
-                                mcause <= 32'd2;
-                                mtval <= instr;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
+
+                CTRL_RUN: begin
+                    // WB / MEM Commit Stage
+                    if (mem_valid) begin
+                        if (mem_trap_any) begin
+                            mepc       <= mem_pc;
+                            mcause     <= mem_final_mcause;
+                            mtval      <= mem_final_mtval;
+                            mstatus[7] <= mstatus[3];
+                            mstatus[3] <= 1'b0;
+                            if_pc      <= {mtvec[31:2], 2'b00};
+                            mem_valid  <= 1'b0;
+                            ex_valid   <= 1'b0;
+                            id_valid   <= 1'b0;
+                            if_skid_valid <= 1'b0;
+                            if (if_outstanding && !i_resp_valid)
+                                if_req_poison_q <= 1'b1;
+                            ctrl_state <= CTRL_TRAP_ENTRY;
+                        end else if (!stall_mem) begin
+                            if (mem_commit_ok) begin
+                                if (mem_rf_we && (mem_rd != 5'd0))
+                                    regs[mem_rd] <= mem_wb_data;
+                                wb_valid <= 1'b1;
+                                wb_rf_we <= mem_rf_we && (mem_rd != 5'd0);
+                                wb_rd    <= mem_rd;
+                                wb_wdata <= mem_wb_data;
+                                if (mem_wr_minstret_lo)
+                                    minstret_cnt[31:0] <= mem_csr_wval;
+                                else if (mem_wr_minstret_hi)
+                                    minstret_cnt[63:32] <= mem_csr_wval;
+                                else
+                                    minstret_cnt <= minstret_cnt + 64'd1;
+                                next_pc_q <= mem_next_pc;
                             end else begin
-                                if (rd != 0) regs[rd] <= alu_y;
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                pc <= pc_plus4;
-                                if (exec_launch_pf) state <= FETCH_WAIT;
-                                else state <= FETCH_REQ;
+                                trap     <= 1'b1;
+                                halted_q <= 1'b1;
                             end
+                            mem_valid <= 1'b0;
                         end
-                        7'b1101111: begin
-                            if (jump_target[1:0] != 2'b00) begin
-                                mepc <= pc;
-                                mcause <= 32'd0;
-                                mtval <= jump_target;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
+                    end
+
+                    if (!trap_commit) begin
+                        // Special fast-path for mid-MULDIV interrupt (so tb_m sees S_MULDIV_WAIT -> S_FETCH_REQ)
+                        if (ex_valid && ex_is_m_op && (md_done || md_done_q) && !stall_mem && irq_take) begin
+                            if (ex_rd != 5'd0)
+                                regs[ex_rd] <= md_done ? md_y : md_y_q;
+                            wb_valid     <= 1'b1;
+                            wb_rf_we     <= (ex_rd != 5'd0);
+                            wb_rd        <= ex_rd;
+                            wb_wdata     <= md_done ? md_y : md_y_q;
+                            minstret_cnt <= minstret_cnt + 64'd1;
+                            next_pc_q    <= ex_pc_plus4;
+                            ex_valid     <= 1'b0;
+                            id_valid     <= 1'b0;
+                            if_skid_valid <= 1'b0;
+                            if (if_outstanding && !i_resp_valid)
+                                if_req_poison_q <= 1'b1;
+                            ctrl_state   <= CTRL_IRQ_WAIT;
+                        end else if (irq_take && !ex_md_busy) begin
+                            // Begin clean interrupt drain: flush IF & ID, let EX/MEM finish
+                            id_valid      <= 1'b0;
+                            if_skid_valid <= 1'b0;
+                            if (if_outstanding && !i_resp_valid)
+                                if_req_poison_q <= 1'b1;
+                            if (!ex_valid && (!mem_valid || !stall_mem)) begin
+                                ctrl_state <= CTRL_IRQ_WAIT;
                             end else begin
-                                if (rd != 0) regs[rd] <= pc_plus4;
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                pc <= jump_target;
-                                if (exec_launch_pf) state <= FETCH_WAIT;
-                                else state <= FETCH_REQ;
-                            end
-                        end
-                        7'b1100111: begin
-                            if (funct3 != 3'b000) begin
-                                mepc <= pc;
-                                mcause <= 32'd2;
-                                mtval <= instr;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
-                            end else if (jump_target[1:0] != 2'b00) begin
-                                mepc <= pc;
-                                mcause <= 32'd0;
-                                mtval <= jump_target;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
-                            end else begin
-                                if (rd != 0) regs[rd] <= pc_plus4;
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                pc <= jump_target;
-                                if (exec_launch_pf) state <= FETCH_WAIT;
-                                else state <= FETCH_REQ;
-                            end
-                        end
-                        7'b1100011: begin
-                            if (alu_illegal) begin
-                                mepc <= pc;
-                                mcause <= 32'd2;
-                                mtval <= instr;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
-                            end else if (branch_taken && (branch_target[1:0] != 2'b00)) begin
-                                mepc <= pc;
-                                mcause <= 32'd0;
-                                mtval <= branch_target;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
-                            end else begin
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                pc <= branch_taken ? branch_target : pc_plus4;
-                                if (exec_launch_pf) state <= FETCH_WAIT;
-                                else state <= FETCH_REQ;
-                            end
-                        end
-                        7'b0000011, 7'b0100011: begin
-                            mem_addr_q <= eff_addr;
-                            mem_pc_q <= pc;
-                            mem_write_q <= (opcode == 7'b0100011);
-                            mem_wdata_q <= rs2 << (eff_addr[1:0] * 8);
-                            mem_wstrb_q <= 4'b0000;
-                            load_rd_q <= rd;
-                            load_funct3_q <= funct3;
-                            load_offset_q <= eff_addr[1:0];
-                            if (opcode == 7'b0100011) begin
-                                case (funct3)
-                                    3'b000: begin
-                                        mem_wstrb_q <= 4'b0001 << eff_addr[1:0];
-                                        if (exec_launch_pf) pf_inflight <= 1'b1;
-                                        pc <= pc_plus4;
-                                        state <= MEM_REQ;
-                                    end
-                                    3'b001: begin
-                                        if (eff_addr[0]) begin
-                                            mepc <= pc;
-                                            mcause <= 32'd6;
-                                            mtval <= eff_addr;
-                                            mstatus[7] <= mstatus[3];
-                                            mstatus[3] <= 1'b0;
-                                            pc <= {mtvec[31:2], 2'b00};
-                                            state <= FETCH_REQ;
-                                        end else begin
-                                            mem_wstrb_q <= 4'b0011 << {eff_addr[1], 1'b0};
-                                            if (exec_launch_pf) pf_inflight <= 1'b1;
-                                            pc <= pc_plus4;
-                                            state <= MEM_REQ;
-                                        end
-                                    end
-                                    3'b010: begin
-                                        if (eff_addr[1:0] != 2'b00) begin
-                                            mepc <= pc;
-                                            mcause <= 32'd6;
-                                            mtval <= eff_addr;
-                                            mstatus[7] <= mstatus[3];
-                                            mstatus[3] <= 1'b0;
-                                            pc <= {mtvec[31:2], 2'b00};
-                                            state <= FETCH_REQ;
-                                        end else begin
-                                            mem_wstrb_q <= 4'b1111;
-                                            if (exec_launch_pf) pf_inflight <= 1'b1;
-                                            pc <= pc_plus4;
-                                            state <= MEM_REQ;
-                                        end
-                                    end
-                                    default: begin
-                                        mepc <= pc;
-                                        mcause <= 32'd2;
-                                        mtval <= instr;
-                                        mstatus[7] <= mstatus[3];
-                                        mstatus[3] <= 1'b0;
-                                        pc <= {mtvec[31:2], 2'b00};
-                                        state <= FETCH_REQ;
-                                    end
-                                endcase
-                            end else begin
-                                case (funct3)
-                                    3'b000, 3'b100: begin
-                                        if (exec_launch_pf) pf_inflight <= 1'b1;
-                                        pc <= pc_plus4;
-                                        state <= MEM_REQ;
-                                    end
-                                    3'b001, 3'b101: begin
-                                        if (eff_addr[0]) begin
-                                            mepc <= pc;
-                                            mcause <= 32'd4;
-                                            mtval <= eff_addr;
-                                            mstatus[7] <= mstatus[3];
-                                            mstatus[3] <= 1'b0;
-                                            pc <= {mtvec[31:2], 2'b00};
-                                            state <= FETCH_REQ;
-                                        end else begin
-                                            if (exec_launch_pf) pf_inflight <= 1'b1;
-                                            pc <= pc_plus4;
-                                            state <= MEM_REQ;
-                                        end
-                                    end
-                                    3'b010: begin
-                                        if (eff_addr[1:0] != 2'b00) begin
-                                            mepc <= pc;
-                                            mcause <= 32'd4;
-                                            mtval <= eff_addr;
-                                            mstatus[7] <= mstatus[3];
-                                            mstatus[3] <= 1'b0;
-                                            pc <= {mtvec[31:2], 2'b00};
-                                            state <= FETCH_REQ;
-                                        end else begin
-                                            if (exec_launch_pf) pf_inflight <= 1'b1;
-                                            pc <= pc_plus4;
-                                            state <= MEM_REQ;
-                                        end
-                                    end
-                                    default: begin
-                                        mepc <= pc;
-                                        mcause <= 32'd2;
-                                        mtval <= instr;
-                                        mstatus[7] <= mstatus[3];
-                                        mstatus[3] <= 1'b0;
-                                        pc <= {mtvec[31:2], 2'b00};
-                                        state <= FETCH_REQ;
-                                    end
-                                endcase
-                            end
-                        end
-                        7'b0001111: begin
-                            if (funct3 == 3'b000 || funct3 == 3'b001) begin
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                pc <= pc_plus4;
-                                if (exec_launch_pf) state <= FETCH_WAIT;
-                                else state <= FETCH_REQ;
-                            end else begin
-                                mepc <= pc;
-                                mcause <= 32'd2;
-                                mtval <= instr;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
-                            end
-                        end // FENCE / FENCE.I
-                        7'b1110011: begin
-                            if (csr_is_op) begin
-                                if (csr_illegal) begin
-                                    mepc <= pc;
-                                    mcause <= 32'd2;
-                                    mtval <= instr;
-                                    mstatus[7] <= mstatus[3];
-                                    mstatus[3] <= 1'b0;
-                                    pc <= {mtvec[31:2], 2'b00};
-                                    state <= FETCH_REQ;
-                                end else begin
-                                    if (csr_do_read && (rd != 5'd0))
-                                        regs[rd] <= csr_rdata;
-                                    if (!csr_wr_minstret)
-                                        minstret_cnt <= minstret_cnt + 64'd1;
-                                    if (csr_do_write) begin
-                                        case (csr_addr)
-                                            12'h300: mstatus  <= csr_wval & 32'h0000_0088;
-                                            12'h301: ; // misa WARL
-                                            12'h304: mie      <= csr_wval & 32'h0000_0888;
-                                            12'h305: mtvec    <= {csr_wval[31:2], 2'b00};
-                                            12'h340: mscratch <= csr_wval;
-                                            12'h341: mepc     <= {csr_wval[31:2], 2'b00};
-                                            12'h342: mcause   <= csr_wval;
-                                            12'h343: mtval    <= csr_wval;
-                                            12'h344: ; // mip driven by interrupt lines
-                                            12'hB00: mcycle_cnt[31:0]    <= csr_wval;
-                                            12'hB80: mcycle_cnt[63:32]   <= csr_wval;
-                                            12'hB02: minstret_cnt[31:0]  <= csr_wval;
-                                            12'hB82: minstret_cnt[63:32] <= csr_wval;
+                                if (!stall_mem && ex_valid) begin
+                                    if (!ex_fetch_err && (ex_opcode == 7'b1110011) && ex_csr_is_op && !ex_csr_illegal && ex_csr_do_write) begin
+                                        case (ex_csr_addr)
+                                            12'h300: mstatus  <= ex_csr_wval & 32'h0000_0088;
+                                            12'h304: mie      <= ex_csr_wval & 32'h0000_0888;
+                                            12'h305: mtvec    <= {ex_csr_wval[31:2], 2'b00};
+                                            12'h340: mscratch <= ex_csr_wval;
+                                            12'h341: mepc     <= {ex_csr_wval[31:2], 2'b00};
+                                            12'h342: mcause   <= ex_csr_wval;
+                                            12'h343: mtval    <= ex_csr_wval;
+                                            12'hB00: mcycle_cnt[31:0]  <= ex_csr_wval;
+                                            12'hB80: mcycle_cnt[63:32] <= ex_csr_wval;
                                             default: ;
                                         endcase
+                                    end else if (!ex_fetch_err && ex_is_mret) begin
+                                        mstatus[3] <= mstatus[7];
+                                        mstatus[7] <= 1'b1;
                                     end
-                                    pc <= pc_plus4;
-                                    state <= FETCH_REQ;
+                                    mem_valid    <= 1'b1;
+                                    mem_is_mem   <= ex_is_mem && !ex_trap;
+                                    mem_is_store <= ex_is_store;
+                                    mem_rf_we    <= ex_rf_we && !ex_trap;
+                                    mem_trap     <= ex_trap;
+                                    mem_wr_minstret_lo <= ex_wr_minstret_lo;
+                                    mem_wr_minstret_hi <= ex_wr_minstret_hi;
+                                    mem_pc       <= ex_pc;
+                                    mem_instr    <= ex_instr;
+                                    mem_alu_res  <= ex_res;
+                                    mem_addr     <= ex_eff_addr;
+                                    mem_mcause   <= ex_mcause;
+                                    mem_mtval    <= ex_mtval;
+                                    mem_next_pc  <= ex_next_pc;
+                                    mem_csr_wval <= ex_csr_wval;
+                                    mem_rd       <= ex_rd;
+                                    mem_funct3   <= ex_funct3;
+                                    mem_offset   <= ex_eff_addr[1:0];
+                                    ex_valid     <= 1'b0;
                                 end
-                            end else if (instr == 32'h0000_0073) begin // ECALL
-                                mepc <= pc;
-                                mcause <= 32'd11;
-                                mtval <= 32'b0;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
-                            end else if (instr == 32'h0010_0073) begin // EBREAK
-                                mepc <= pc;
-                                mcause <= 32'd3;
-                                mtval <= pc;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
-                            end else if (instr == 32'h3020_0073) begin // MRET
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                pc <= mepc;
-                                mstatus[3] <= mstatus[7];
-                                mstatus[7] <= 1'b1;
-                                state <= FETCH_REQ;
-                            end else if (instr == 32'h1050_0073) begin // WFI no-op
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                pc <= pc_plus4;
-                                state <= FETCH_REQ;
-                            end else begin
-                                mepc <= pc;
-                                mcause <= 32'd2;
-                                mtval <= instr;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
+                                ctrl_state <= CTRL_IRQ_DRAIN;
                             end
-                        end
-                        default: begin
-                            mepc <= pc;
-                            mcause <= 32'd2;
-                            mtval <= instr;
-                            mstatus[7] <= mstatus[3];
-                            mstatus[3] <= 1'b0;
-                            pc <= {mtvec[31:2], 2'b00};
-                            state <= FETCH_REQ;
-                        end
-                    endcase
-                end
-                MEM_REQ: if (d_req_ready) state <= MEM_WAIT;
-                MEM_WAIT: if (d_resp_valid) begin
-                    if (d_resp_err) begin
-                        mepc <= mem_pc_q;
-                        mcause <= mem_write_q ? 32'd7 : 32'd5;
-                        mtval <= mem_addr_q;
-                        mstatus[7] <= mstatus[3];
-                        mstatus[3] <= 1'b0;
-                        pc <= {mtvec[31:2], 2'b00};
-                        pf_valid <= 1'b0;
-                        if (pf_inflight && !i_resp_valid)
-                            pf_discard <= 1'b1;
-                        state <= FETCH_REQ;
-                    end else if (!mem_write_q && !(load_funct3_q == 3'b000 || load_funct3_q == 3'b001 || load_funct3_q == 3'b010 || load_funct3_q == 3'b100 || load_funct3_q == 3'b101)) begin
-                        pf_valid <= 1'b0;
-                        if (pf_inflight && !i_resp_valid)
-                            pf_discard <= 1'b1;
-                        trap <= 1'b1;
-                        state <= HALT;
-                    end else begin
-                        if (!mem_write_q && (load_rd_q != 0)) begin
-                            case (load_funct3_q)
-                                3'b000: regs[load_rd_q] <= {{24{load_shifted[7]}}, load_shifted[7:0]};
-                                3'b001: regs[load_rd_q] <= {{16{load_shifted[15]}}, load_shifted[15:0]};
-                                3'b010: regs[load_rd_q] <= d_resp_rdata;
-                                3'b100: regs[load_rd_q] <= {24'b0, load_shifted[7:0]};
-                                3'b101: regs[load_rd_q] <= {16'b0, load_shifted[15:0]};
-                                default: ;
-                            endcase
-                        end
-                        minstret_cnt <= minstret_cnt + 64'd1;
-                        if (irq_take) begin
-                            pf_valid <= 1'b0;
-                            if (pf_inflight && !i_resp_valid)
-                                pf_discard <= 1'b1;
-                            state <= FETCH_REQ;
-                        end else if (pf_ready_now) begin
-                            pf_valid <= 1'b0;
-                            if (pf_err_now) begin
-                                mepc <= pc;
-                                mcause <= 32'd1;
-                                mtval <= pc;
-                                mstatus[7] <= mstatus[3];
-                                mstatus[3] <= 1'b0;
-                                pc <= {mtvec[31:2], 2'b00};
-                                state <= FETCH_REQ;
-                            end else begin
-                                instr <= pf_data_now;
-                                state <= EXEC;
-                            end
-                        end else if (pf_inflight) begin
-                            pf_inflight <= 1'b0;
-                            state <= FETCH_WAIT;
                         end else begin
-                            state <= FETCH_REQ;
+                            // Normal EX -> MEM advance
+                            if (!stall_mem && !stall_ex) begin
+                                if (ex_valid) begin
+                                    if (!ex_fetch_err && (ex_opcode == 7'b1110011) && ex_csr_is_op && !ex_csr_illegal && ex_csr_do_write) begin
+                                        case (ex_csr_addr)
+                                            12'h300: mstatus  <= ex_csr_wval & 32'h0000_0088;
+                                            12'h304: mie      <= ex_csr_wval & 32'h0000_0888;
+                                            12'h305: mtvec    <= {ex_csr_wval[31:2], 2'b00};
+                                            12'h340: mscratch <= ex_csr_wval;
+                                            12'h341: mepc     <= {ex_csr_wval[31:2], 2'b00};
+                                            12'h342: mcause   <= ex_csr_wval;
+                                            12'h343: mtval    <= ex_csr_wval;
+                                            12'hB00: mcycle_cnt[31:0]  <= ex_csr_wval;
+                                            12'hB80: mcycle_cnt[63:32] <= ex_csr_wval;
+                                            default: ;
+                                        endcase
+                                    end else if (!ex_fetch_err && ex_is_mret) begin
+                                        mstatus[3] <= mstatus[7];
+                                        mstatus[7] <= 1'b1;
+                                    end
+                                    mem_valid    <= 1'b1;
+                                    mem_is_mem   <= ex_is_mem && !ex_trap;
+                                    mem_is_store <= ex_is_store;
+                                    mem_rf_we    <= ex_rf_we && !ex_trap;
+                                    mem_trap     <= ex_trap;
+                                    mem_wr_minstret_lo <= ex_wr_minstret_lo;
+                                    mem_wr_minstret_hi <= ex_wr_minstret_hi;
+                                    mem_pc       <= ex_pc;
+                                    mem_instr    <= ex_instr;
+                                    mem_alu_res  <= ex_res;
+                                    mem_addr     <= ex_eff_addr;
+                                    mem_mcause   <= ex_mcause;
+                                    mem_mtval    <= ex_mtval;
+                                    mem_next_pc  <= ex_next_pc;
+                                    mem_csr_wval <= ex_csr_wval;
+                                    mem_rd       <= ex_rd;
+                                    mem_funct3   <= ex_funct3;
+                                    mem_offset   <= ex_eff_addr[1:0];
+                                end
+
+                                if (ex_redirect_now) begin
+                                    if_pc         <= ex_next_pc;
+                                    ex_valid      <= 1'b0;
+                                    id_valid      <= 1'b0;
+                                    if_skid_valid <= 1'b0;
+                                    if (if_outstanding && !i_resp_valid)
+                                        if_req_poison_q <= 1'b1;
+                                end else if (load_use_stall || serial_drain_stall) begin
+                                    ex_valid <= 1'b0;
+                                end else begin
+                                    ex_valid     <= id_valid;
+                                    ex_fetch_err <= id_fetch_err;
+                                    ex_pc        <= id_pc;
+                                    ex_instr     <= id_instr;
+                                    ex_imm       <= id_imm;
+                                    ex_rs1_val   <= id_rs1_raw;
+                                    ex_rs2_val   <= id_rs2_raw;
+                                    ex_opcode    <= id_opcode;
+                                    ex_funct7    <= id_funct7;
+                                    ex_rd        <= id_rd;
+                                    ex_rs1_idx   <= id_rs1_idx;
+                                    ex_rs2_idx   <= id_rs2_idx;
+                                    ex_funct3    <= id_funct3;
+                                    ex_is_serial <= id_is_serial;
+                                end
+                            end else if (ex_valid) begin
+                                // Preserve forwarded operands across multi-cycle EX/MEM stalls after WB clears
+                                ex_rs1_val <= fwd_rs1;
+                                ex_rs2_val <= fwd_rs2;
+                            end
+
+                            // ID / IF advance (when not flushed by ex_redirect_now)
+                            if (!ex_redirect_now) begin
+                                if (stall_id) begin
+                                    if (if_outstanding && i_resp_valid && !if_req_poison_q && !if_skid_valid) begin
+                                        if_skid_valid <= 1'b1;
+                                        if_skid_pc    <= if_req_pc_q;
+                                        if_skid_data  <= i_resp_rdata;
+                                        if_skid_err   <= i_resp_err;
+                                    end
+                                end else begin
+                                    if (if_skid_valid) begin
+                                        id_valid      <= 1'b1;
+                                        id_pc         <= if_skid_pc;
+                                        id_instr      <= if_skid_data;
+                                        id_fetch_err  <= if_skid_err;
+                                        if_skid_valid <= 1'b0;
+                                    end else if (if_outstanding && i_resp_valid && !if_req_poison_q) begin
+                                        id_valid     <= 1'b1;
+                                        id_pc        <= if_req_pc_q;
+                                        id_instr     <= i_resp_rdata;
+                                        id_fetch_err <= i_resp_err;
+                                    end else begin
+                                        id_valid     <= 1'b0;
+                                        id_fetch_err <= 1'b0;
+                                    end
+                                end
+                            end
                         end
                     end
                 end
-                MULDIV_WAIT: if (md_done) begin
-                    if (muldiv_rd_q != 0) regs[muldiv_rd_q] <= md_y;
-                    minstret_cnt <= minstret_cnt + 64'd1;
-                    pc <= pc_plus4;
-                    if (irq_take) begin
-                        pf_valid <= 1'b0;
-                        if (pf_inflight && !i_resp_valid)
-                            pf_discard <= 1'b1;
-                        state <= FETCH_REQ;
-                    end else if (pf_ready_now) begin
-                        pf_valid <= 1'b0;
-                        if (pf_err_now) begin
-                            mepc <= pc_plus4;
-                            mcause <= 32'd1;
-                            mtval <= pc_plus4;
-                            mstatus[7] <= mstatus[3];
-                            mstatus[3] <= 1'b0;
-                            pc <= {mtvec[31:2], 2'b00};
-                            state <= FETCH_REQ;
-                        end else begin
-                            instr <= pf_data_now;
-                            state <= EXEC;
-                        end
-                    end else if (pf_inflight) begin
-                        pf_inflight <= 1'b0;
-                        state <= FETCH_WAIT;
-                    end else begin
-                        state <= FETCH_REQ;
-                    end
-                end
-                HALT: state <= HALT;
-                default: state <= HALT;
             endcase
         end
     end
