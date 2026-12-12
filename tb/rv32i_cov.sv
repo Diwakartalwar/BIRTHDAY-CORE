@@ -157,6 +157,7 @@ module rv32i_cov (
     end
 
     task report;
+`ifdef VERBOSE
         integer k, ran_i, ran_m;
         begin
             ran_i = 0;
@@ -179,5 +180,6 @@ module rv32i_cov (
             end
             $write("\n");
         end
+`endif
     endtask
 endmodule
