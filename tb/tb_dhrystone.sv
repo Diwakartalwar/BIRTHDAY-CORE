@@ -136,25 +136,23 @@ module tb_dhrystone;
             total_cycles <= total_cycles + 1;
             prev_state <= dut.u_core.state;
 
-            // Passive cycle/instruction window attribution
-            if (dut.u_core.state == 3'd2) begin
-                cur_instr <= dut.u_core.instr;
-            end
-
+            // Passive cycle/instruction window attribution (EXEC-to-EXEC)
             if (!win_active && !win_done) begin
-                if (dut.u_core.state == 3'd0 && dut.u_core.pc == start_pc) begin
+                if (dut.u_core.state == 3'd2 && dut.u_core.pc == start_pc) begin
                     win_active <= 1'b1;
+                    cur_instr <= dut.u_core.instr;
                     cur_cyc <= 64'd1;
                     win_cycles <= 64'd1;
                 end
             end else if (win_active) begin
-                if (dut.u_core.state == 3'd0 && prev_state != 3'd0) begin
+                if (dut.u_core.state == 3'd2) begin
                     record_insn(cur_instr, cur_cyc);
                     if (dut.u_core.pc == stop_pc) begin
                         win_active <= 1'b0;
                         win_done <= 1'b1;
                         cur_cyc <= 64'd0;
                     end else begin
+                        cur_instr <= dut.u_core.instr;
                         cur_cyc <= 64'd1;
                         win_cycles <= win_cycles + 64'd1;
                     end

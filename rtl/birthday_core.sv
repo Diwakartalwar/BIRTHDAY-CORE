@@ -62,6 +62,10 @@ module birthday_core (
     logic [31:0] md_y;
     logic [4:0]  muldiv_rd_q;
     logic        csr_wr_mcycle, csr_wr_minstret;
+    logic        pf_inflight, pf_valid, pf_err, pf_discard;
+    logic [31:0] pf_data, exec_pf_addr, pf_data_now;
+    logic        exec_pf_en, exec_launch_pf, pf_ready_now, pf_err_now;
+    logic        jump_aligned, branch_aligned, eff_half_ok, eff_word_ok;
     integer n;
 
     assign opcode = instr[6:0];
@@ -217,8 +221,66 @@ module birthday_core (
                            ((csr_addr == 12'hB00) || (csr_addr == 12'hB80));
     assign csr_wr_minstret = (state == EXEC) && csr_is_op && !csr_illegal && csr_do_write &&
                              ((csr_addr == 12'hB02) || (csr_addr == 12'hB82));
-    assign i_req_valid = (state == FETCH_REQ) && !irq_take;
-    assign i_req_addr = pc;
+
+    assign jump_aligned   = (jump_target[1:0] == 2'b00);
+    assign branch_aligned = (branch_target[1:0] == 2'b00);
+    assign eff_half_ok    = !eff_addr[0];
+    assign eff_word_ok    = (eff_addr[1:0] == 2'b00);
+
+    always_comb begin
+        exec_pf_en   = 1'b0;
+        exec_pf_addr = pc_plus4;
+        case (opcode)
+            7'b0110111, 7'b0010111, 7'b0010011, 7'b0110011: begin
+                exec_pf_en   = !alu_illegal;
+                exec_pf_addr = pc_plus4;
+            end
+            7'b1101111: begin
+                exec_pf_en   = jump_aligned;
+                exec_pf_addr = jump_target;
+            end
+            7'b1100111: begin
+                exec_pf_en   = (funct3 == 3'b000) && jump_aligned;
+                exec_pf_addr = jump_target;
+            end
+            7'b1100011: begin
+                exec_pf_en   = !alu_illegal && !(branch_taken && !branch_aligned);
+                exec_pf_addr = branch_taken ? branch_target : pc_plus4;
+            end
+            7'b0000011: begin
+                case (funct3)
+                    3'b000, 3'b100: exec_pf_en = 1'b1;
+                    3'b001, 3'b101: exec_pf_en = eff_half_ok;
+                    3'b010:         exec_pf_en = eff_word_ok;
+                    default:        exec_pf_en = 1'b0;
+                endcase
+                exec_pf_addr = pc_plus4;
+            end
+            7'b0100011: begin
+                case (funct3)
+                    3'b000:  exec_pf_en = 1'b1;
+                    3'b001:  exec_pf_en = eff_half_ok;
+                    3'b010:  exec_pf_en = eff_word_ok;
+                    default: exec_pf_en = 1'b0;
+                endcase
+                exec_pf_addr = pc_plus4;
+            end
+            7'b0001111: begin
+                exec_pf_en   = (funct3 == 3'b000);
+                exec_pf_addr = pc_plus4;
+            end
+            default: exec_pf_en = 1'b0;
+        endcase
+    end
+
+    assign exec_launch_pf = (state == EXEC) && exec_pf_en && !irq_take && !pf_valid && !pf_inflight && !pf_discard && i_req_ready;
+    assign pf_ready_now   = pf_valid || (pf_inflight && !pf_discard && i_resp_valid);
+    assign pf_data_now    = pf_valid ? pf_data : i_resp_rdata;
+    assign pf_err_now     = pf_valid ? pf_err  : i_resp_err;
+
+    assign i_req_valid = ((state == FETCH_REQ) && !irq_take && !pf_valid && !pf_inflight && !pf_discard) ||
+                         ((state == EXEC) && exec_pf_en && !irq_take && !pf_valid && !pf_inflight && !pf_discard);
+    assign i_req_addr  = (state == EXEC) ? exec_pf_addr : pc;
     assign d_req_valid = (state == MEM_REQ);
     assign d_req_write = mem_write_q;
     assign d_req_addr = mem_addr_q;
@@ -284,11 +346,26 @@ module birthday_core (
             load_funct3_q <= 0;
             load_offset_q <= 0;
             muldiv_rd_q <= 0;
+            pf_inflight <= 1'b0;
+            pf_valid <= 1'b0;
+            pf_err <= 1'b0;
+            pf_discard <= 1'b0;
+            pf_data <= 32'b0;
             for (n = 0; n < 32; n = n + 1) regs[n] <= 0;
         end else begin
             regs[0] <= 0;
             if (!csr_wr_mcycle)
                 mcycle_cnt <= mcycle_cnt + 64'd1;
+            if ((state != FETCH_WAIT) && pf_inflight && i_resp_valid) begin
+                pf_inflight <= 1'b0;
+                if (pf_discard) begin
+                    pf_discard <= 1'b0;
+                end else begin
+                    pf_valid <= 1'b1;
+                    pf_data  <= i_resp_rdata;
+                    pf_err   <= i_resp_err;
+                end
+            end
             case (state)
                 FETCH_REQ: begin
                     if (irq_take) begin
@@ -298,13 +375,32 @@ module birthday_core (
                         mstatus[7] <= mstatus[3];
                         mstatus[3] <= 1'b0;
                         pc <= {mtvec[31:2], 2'b00};
+                        pf_valid <= 1'b0;
+                        if (pf_inflight && !i_resp_valid)
+                            pf_discard <= 1'b1;
                         state <= FETCH_REQ;
-                    end else if (i_req_ready) begin
+                    end else if (pf_ready_now) begin
+                        pf_valid <= 1'b0;
+                        if (pf_err_now) begin
+                            mepc <= pc;
+                            mcause <= 32'd1;
+                            mtval <= pc;
+                            mstatus[7] <= mstatus[3];
+                            mstatus[3] <= 1'b0;
+                            pc <= {mtvec[31:2], 2'b00};
+                            state <= FETCH_REQ;
+                        end else begin
+                            instr <= pf_data_now;
+                            state <= EXEC;
+                        end
+                    end else if (!pf_discard && !pf_inflight && i_req_ready) begin
                         state <= FETCH_WAIT;
                     end
                 end
                 FETCH_WAIT: if (i_resp_valid) begin
-                    if (i_resp_err) begin
+                    if (irq_take) begin
+                        state <= FETCH_REQ;
+                    end else if (i_resp_err) begin
                         mepc <= pc;
                         mcause <= 32'd1;
                         mtval <= pc;
@@ -322,6 +418,7 @@ module birthday_core (
                         7'b0110111, 7'b0010111, 7'b0010011, 7'b0110011: begin
                             if (is_m_op) begin
                                 muldiv_rd_q <= rd;
+                                if (exec_launch_pf) pf_inflight <= 1'b1;
                                 state <= MULDIV_WAIT;
                             end else if (alu_illegal) begin
                                 mepc <= pc;
@@ -335,7 +432,8 @@ module birthday_core (
                                 if (rd != 0) regs[rd] <= alu_y;
                                 minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= pc_plus4;
-                                state <= FETCH_REQ;
+                                if (exec_launch_pf) state <= FETCH_WAIT;
+                                else state <= FETCH_REQ;
                             end
                         end
                         7'b1101111: begin
@@ -351,7 +449,8 @@ module birthday_core (
                                 if (rd != 0) regs[rd] <= pc_plus4;
                                 minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= jump_target;
-                                state <= FETCH_REQ;
+                                if (exec_launch_pf) state <= FETCH_WAIT;
+                                else state <= FETCH_REQ;
                             end
                         end
                         7'b1100111: begin
@@ -375,7 +474,8 @@ module birthday_core (
                                 if (rd != 0) regs[rd] <= pc_plus4;
                                 minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= jump_target;
-                                state <= FETCH_REQ;
+                                if (exec_launch_pf) state <= FETCH_WAIT;
+                                else state <= FETCH_REQ;
                             end
                         end
                         7'b1100011: begin
@@ -398,7 +498,8 @@ module birthday_core (
                             end else begin
                                 minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= branch_taken ? branch_target : pc_plus4;
-                                state <= FETCH_REQ;
+                                if (exec_launch_pf) state <= FETCH_WAIT;
+                                else state <= FETCH_REQ;
                             end
                         end
                         7'b0000011, 7'b0100011: begin
@@ -414,6 +515,7 @@ module birthday_core (
                                 case (funct3)
                                     3'b000: begin
                                         mem_wstrb_q <= 4'b0001 << eff_addr[1:0];
+                                        if (exec_launch_pf) pf_inflight <= 1'b1;
                                         pc <= pc_plus4;
                                         state <= MEM_REQ;
                                     end
@@ -428,6 +530,7 @@ module birthday_core (
                                             state <= FETCH_REQ;
                                         end else begin
                                             mem_wstrb_q <= 4'b0011 << {eff_addr[1], 1'b0};
+                                            if (exec_launch_pf) pf_inflight <= 1'b1;
                                             pc <= pc_plus4;
                                             state <= MEM_REQ;
                                         end
@@ -443,6 +546,7 @@ module birthday_core (
                                             state <= FETCH_REQ;
                                         end else begin
                                             mem_wstrb_q <= 4'b1111;
+                                            if (exec_launch_pf) pf_inflight <= 1'b1;
                                             pc <= pc_plus4;
                                             state <= MEM_REQ;
                                         end
@@ -460,6 +564,7 @@ module birthday_core (
                             end else begin
                                 case (funct3)
                                     3'b000, 3'b100: begin
+                                        if (exec_launch_pf) pf_inflight <= 1'b1;
                                         pc <= pc_plus4;
                                         state <= MEM_REQ;
                                     end
@@ -473,6 +578,7 @@ module birthday_core (
                                             pc <= {mtvec[31:2], 2'b00};
                                             state <= FETCH_REQ;
                                         end else begin
+                                            if (exec_launch_pf) pf_inflight <= 1'b1;
                                             pc <= pc_plus4;
                                             state <= MEM_REQ;
                                         end
@@ -487,6 +593,7 @@ module birthday_core (
                                             pc <= {mtvec[31:2], 2'b00};
                                             state <= FETCH_REQ;
                                         end else begin
+                                            if (exec_launch_pf) pf_inflight <= 1'b1;
                                             pc <= pc_plus4;
                                             state <= MEM_REQ;
                                         end
@@ -507,7 +614,8 @@ module birthday_core (
                             if (funct3 == 3'b000 || funct3 == 3'b001) begin
                                 minstret_cnt <= minstret_cnt + 64'd1;
                                 pc <= pc_plus4;
-                                state <= FETCH_REQ;
+                                if (exec_launch_pf) state <= FETCH_WAIT;
+                                else state <= FETCH_REQ;
                             end else begin
                                 mepc <= pc;
                                 mcause <= 32'd2;
@@ -610,49 +718,84 @@ module birthday_core (
                         mstatus[7] <= mstatus[3];
                         mstatus[3] <= 1'b0;
                         pc <= {mtvec[31:2], 2'b00};
+                        pf_valid <= 1'b0;
+                        if (pf_inflight && !i_resp_valid)
+                            pf_discard <= 1'b1;
                         state <= FETCH_REQ;
-                    end else if (!mem_write_q) begin
-                        case (load_funct3_q)
-                            3'b000: begin
-                                if (load_rd_q != 0) regs[load_rd_q] <= {{24{load_shifted[7]}}, load_shifted[7:0]};
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                state <= FETCH_REQ;
-                            end
-                            3'b001: begin
-                                if (load_rd_q != 0) regs[load_rd_q] <= {{16{load_shifted[15]}}, load_shifted[15:0]};
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                state <= FETCH_REQ;
-                            end
-                            3'b010: begin
-                                if (load_rd_q != 0) regs[load_rd_q] <= d_resp_rdata;
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                state <= FETCH_REQ;
-                            end
-                            3'b100: begin
-                                if (load_rd_q != 0) regs[load_rd_q] <= {24'b0, load_shifted[7:0]};
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                state <= FETCH_REQ;
-                            end
-                            3'b101: begin
-                                if (load_rd_q != 0) regs[load_rd_q] <= {16'b0, load_shifted[15:0]};
-                                minstret_cnt <= minstret_cnt + 64'd1;
-                                state <= FETCH_REQ;
-                            end
-                            default: begin
-                                trap <= 1'b1;
-                                state <= HALT;
-                            end
-                        endcase
+                    end else if (!mem_write_q && !(load_funct3_q == 3'b000 || load_funct3_q == 3'b001 || load_funct3_q == 3'b010 || load_funct3_q == 3'b100 || load_funct3_q == 3'b101)) begin
+                        pf_valid <= 1'b0;
+                        if (pf_inflight && !i_resp_valid)
+                            pf_discard <= 1'b1;
+                        trap <= 1'b1;
+                        state <= HALT;
                     end else begin
+                        if (!mem_write_q && (load_rd_q != 0)) begin
+                            case (load_funct3_q)
+                                3'b000: regs[load_rd_q] <= {{24{load_shifted[7]}}, load_shifted[7:0]};
+                                3'b001: regs[load_rd_q] <= {{16{load_shifted[15]}}, load_shifted[15:0]};
+                                3'b010: regs[load_rd_q] <= d_resp_rdata;
+                                3'b100: regs[load_rd_q] <= {24'b0, load_shifted[7:0]};
+                                3'b101: regs[load_rd_q] <= {16'b0, load_shifted[15:0]};
+                                default: ;
+                            endcase
+                        end
                         minstret_cnt <= minstret_cnt + 64'd1;
-                        state <= FETCH_REQ;
+                        if (irq_take) begin
+                            pf_valid <= 1'b0;
+                            if (pf_inflight && !i_resp_valid)
+                                pf_discard <= 1'b1;
+                            state <= FETCH_REQ;
+                        end else if (pf_ready_now) begin
+                            pf_valid <= 1'b0;
+                            if (pf_err_now) begin
+                                mepc <= pc;
+                                mcause <= 32'd1;
+                                mtval <= pc;
+                                mstatus[7] <= mstatus[3];
+                                mstatus[3] <= 1'b0;
+                                pc <= {mtvec[31:2], 2'b00};
+                                state <= FETCH_REQ;
+                            end else begin
+                                instr <= pf_data_now;
+                                state <= EXEC;
+                            end
+                        end else if (pf_inflight) begin
+                            pf_inflight <= 1'b0;
+                            state <= FETCH_WAIT;
+                        end else begin
+                            state <= FETCH_REQ;
+                        end
                     end
                 end
                 MULDIV_WAIT: if (md_done) begin
                     if (muldiv_rd_q != 0) regs[muldiv_rd_q] <= md_y;
                     minstret_cnt <= minstret_cnt + 64'd1;
                     pc <= pc_plus4;
-                    state <= FETCH_REQ;
+                    if (irq_take) begin
+                        pf_valid <= 1'b0;
+                        if (pf_inflight && !i_resp_valid)
+                            pf_discard <= 1'b1;
+                        state <= FETCH_REQ;
+                    end else if (pf_ready_now) begin
+                        pf_valid <= 1'b0;
+                        if (pf_err_now) begin
+                            mepc <= pc_plus4;
+                            mcause <= 32'd1;
+                            mtval <= pc_plus4;
+                            mstatus[7] <= mstatus[3];
+                            mstatus[3] <= 1'b0;
+                            pc <= {mtvec[31:2], 2'b00};
+                            state <= FETCH_REQ;
+                        end else begin
+                            instr <= pf_data_now;
+                            state <= EXEC;
+                        end
+                    end else if (pf_inflight) begin
+                        pf_inflight <= 1'b0;
+                        state <= FETCH_WAIT;
+                    end else begin
+                        state <= FETCH_REQ;
+                    end
                 end
                 HALT: state <= HALT;
                 default: state <= HALT;
