@@ -71,8 +71,9 @@ module tb_m;
                 md_wait_cnt <= 0;
             end
 
-            // Verify interrupt was NOT taken mid-divide, and WAS taken right after MULDIV_WAIT
-            if ((prev_state == 3'd6) && (dut.u_core.state == 3'd0) && mid_div_irq_injected) begin
+            // Mark when MULDIV_WAIT transitions to FETCH_REQ after mid-divide IRQ injection
+            if (mid_div_irq_injected && !mid_div_irq_checked &&
+                (prev_state == 3'd6) && (dut.u_core.state == 3'd0)) begin
                 mid_div_irq_checked <= 1'b1;
             end
         end
@@ -112,10 +113,12 @@ module tb_m;
 
     always @(negedge clk) begin
         if (rst_n) begin
-            // While in MULDIV_WAIT, core must never jump to mtvec or drop MIE
-            if ((dut.u_core.state == 3'd6) && mid_div_irq_injected) begin
-                if (dut.u_core.mstatus[3] !== 1'b1)
+            if (mid_div_irq_injected && !mid_div_irq_checked &&
+                (prev_state == 3'd6) && (dut.u_core.state == 3'd0)) begin
+                if (dut.u_core.pc == 32'h0000_0300)
                     $fatal(1, "Interrupt taken mid-divide before MULDIV_WAIT completed");
+                if (dut.u_core.mstatus[3] !== 1'b1)
+                    $fatal(1, "MIE cleared prematurely during MULDIV_WAIT");
             end
             // Right when handler starts (pc == mtvec = 0x300) after mid-div IRQ
             if (mid_div_irq_checked && (dut.u_core.pc == 32'h0000_0300) && (dut.u_core.state == 3'd0)) begin

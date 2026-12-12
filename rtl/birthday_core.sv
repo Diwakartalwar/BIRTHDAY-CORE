@@ -603,21 +603,11 @@ module birthday_core (
                         state <= FETCH_REQ;
                     end
                 end
-                MULDIV_WAIT: begin
-                    if (irq_take) begin
-                        mepc <= pc;
-                        mcause <= {1'b1, 27'b0, irq_code};
-                        mtval <= 32'b0;
-                        mstatus[7] <= mstatus[3];
-                        mstatus[3] <= 1'b0;
-                        pc <= {mtvec[31:2], 2'b00};
-                        state <= FETCH_REQ;
-                    end else if (md_done) begin
-                        if (muldiv_rd_q != 0) regs[muldiv_rd_q] <= md_y;
-                        minstret_cnt <= minstret_cnt + 64'd1;
-                        pc <= pc_plus4;
-                        state <= FETCH_REQ;
-                    end
+                MULDIV_WAIT: if (md_done) begin
+                    if (muldiv_rd_q != 0) regs[muldiv_rd_q] <= md_y;
+                    minstret_cnt <= minstret_cnt + 64'd1;
+                    pc <= pc_plus4;
+                    state <= FETCH_REQ;
                 end
                 HALT: state <= HALT;
                 default: state <= HALT;
