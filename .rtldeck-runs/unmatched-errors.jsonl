@@ -1,2 +1,4 @@
 {"timestamp":"2026-12-12T08:10:34.563Z","backend":"verilator","stream":"stderr","line":"%Error: Exiting due to 16 warning(s)"}
 {"timestamp":"2026-12-12T08:18:22.982Z","backend":"verilator","stream":"stderr","line":"%Error: Exiting due to 10 warning(s)"}
+{"timestamp":"2026-12-12T08:33:41.019Z","backend":"iverilog","stream":"stderr","line":"C:\\developments\\BIRTHDAY-CORE\\birthday_core.sv:1: error: 'birthday_core' has already been declared in this scope."}
+{"timestamp":"2026-12-12T08:33:41.025Z","backend":"iverilog","stream":"stderr","line":"C:\\developments\\BIRTHDAY-CORE\\birthday_core.sv:336: error: Module birthday_core was already declared here: C:\\developments\\BIRTHDAY-CORE\\rtl\\birthday_core.sv:1"}
