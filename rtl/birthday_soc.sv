@@ -18,6 +18,10 @@ module birthday_soc (
     input  logic        dmem_resp_valid,
     input  logic [31:0] dmem_resp_rdata,
 
+    input  logic        irq_timer,
+    input  logic        irq_soft,
+    input  logic        irq_ext,
+
     output logic [31:0] pc_debug,
     output logic        trap
 );
@@ -27,11 +31,78 @@ module birthday_soc (
     logic [31:0] dc_req_addr, dc_req_wdata, dc_resp_rdata;
     logic [3:0] dc_req_wstrb;
 
+    logic dcache_req_valid, dcache_req_ready, dcache_resp_valid;
+    logic [31:0] dcache_resp_rdata;
+
+    logic is_dev_addr;
+    logic dev_resp_valid;
+    logic [31:0] dev_resp_rdata;
+    logic [63:0] mtime, mtimecmp;
+    logic timer_irq;
+    integer k;
+
     logic ic_mem_req_valid, ic_mem_req_ready, ic_mem_resp_valid;
     logic [31:0] ic_mem_req_addr, ic_mem_resp_rdata;
     logic dc_mem_req_valid, dc_mem_req_ready, dc_mem_req_write, dc_mem_resp_valid;
     logic [31:0] dc_mem_req_addr, dc_mem_req_wdata, dc_mem_resp_rdata;
     logic [3:0] dc_mem_req_wstrb;
+
+    assign is_dev_addr = (dc_req_addr[31:16] == 16'h0200);
+    assign timer_irq = (mtime >= mtimecmp);
+
+    assign dcache_req_valid = dc_req_valid && !is_dev_addr;
+    assign dc_req_ready = is_dev_addr ? 1'b1 : dcache_req_ready;
+    assign dc_resp_valid = dcache_resp_valid || dev_resp_valid;
+    assign dc_resp_rdata = dev_resp_valid ? dev_resp_rdata : dcache_resp_rdata;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            mtime          <= 64'd0;
+            mtimecmp       <= 64'hFFFF_FFFF_FFFF_FFFF;
+            dev_resp_valid <= 1'b0;
+            dev_resp_rdata <= 32'd0;
+        end else begin
+            mtime <= mtime + 64'd1;
+            dev_resp_valid <= 1'b0;
+
+            if (dc_req_valid && is_dev_addr && dc_req_ready) begin
+                dev_resp_valid <= 1'b1;
+                if (dc_req_write) begin
+                    case ({dc_req_addr[31:2], 2'b00})
+                        32'h0200_4000: begin
+                            for (k = 0; k < 4; k = k + 1)
+                                if (dc_req_wstrb[k])
+                                    mtimecmp[k*8 +: 8] <= dc_req_wdata[k*8 +: 8];
+                        end
+                        32'h0200_4004: begin
+                            for (k = 0; k < 4; k = k + 1)
+                                if (dc_req_wstrb[k])
+                                    mtimecmp[32 + k*8 +: 8] <= dc_req_wdata[k*8 +: 8];
+                        end
+                        32'h0200_BFF8: begin
+                            for (k = 0; k < 4; k = k + 1)
+                                if (dc_req_wstrb[k])
+                                    mtime[k*8 +: 8] <= dc_req_wdata[k*8 +: 8];
+                        end
+                        32'h0200_BFFC: begin
+                            for (k = 0; k < 4; k = k + 1)
+                                if (dc_req_wstrb[k])
+                                    mtime[32 + k*8 +: 8] <= dc_req_wdata[k*8 +: 8];
+                        end
+                        default: ;
+                    endcase
+                end else begin
+                    case ({dc_req_addr[31:2], 2'b00})
+                        32'h0200_4000: dev_resp_rdata <= mtimecmp[31:0];
+                        32'h0200_4004: dev_resp_rdata <= mtimecmp[63:32];
+                        32'h0200_BFF8: dev_resp_rdata <= mtime[31:0];
+                        32'h0200_BFFC: dev_resp_rdata <= mtime[63:32];
+                        default:       dev_resp_rdata <= 32'd0;
+                    endcase
+                end
+            end
+        end
+    end
 
     birthday_core u_core (
         .clk(clk), .rst_n(rst_n),
@@ -40,6 +111,7 @@ module birthday_soc (
         .d_req_valid(dc_req_valid), .d_req_ready(dc_req_ready), .d_req_write(dc_req_write),
         .d_req_addr(dc_req_addr), .d_req_wdata(dc_req_wdata), .d_req_wstrb(dc_req_wstrb),
         .d_resp_valid(dc_resp_valid), .d_resp_rdata(dc_resp_rdata),
+        .irq_timer(irq_timer | timer_irq), .irq_soft(irq_soft), .irq_ext(irq_ext),
         .pc_debug(pc_debug), .trap(trap)
     );
 
@@ -55,9 +127,9 @@ module birthday_soc (
 
     direct_mapped_cache #(.LINES(256), .READ_ONLY(0)) u_dcache (
         .clk(clk), .rst_n(rst_n),
-        .req_valid(dc_req_valid), .req_ready(dc_req_ready), .req_write(dc_req_write),
+        .req_valid(dcache_req_valid), .req_ready(dcache_req_ready), .req_write(dc_req_write),
         .req_addr(dc_req_addr), .req_wdata(dc_req_wdata), .req_wstrb(dc_req_wstrb),
-        .resp_valid(dc_resp_valid), .resp_rdata(dc_resp_rdata),
+        .resp_valid(dcache_resp_valid), .resp_rdata(dcache_resp_rdata),
         .mem_req_valid(dc_mem_req_valid), .mem_req_ready(dc_mem_req_ready),
         .mem_req_write(dc_mem_req_write), .mem_req_addr(dc_mem_req_addr),
         .mem_req_wdata(dc_mem_req_wdata), .mem_req_wstrb(dc_mem_req_wstrb),

@@ -17,10 +17,14 @@ module birthday_core (
     input  logic        d_resp_valid,
     input  logic [31:0] d_resp_rdata,
 
+    input  logic        irq_timer,
+    input  logic        irq_soft,
+    input  logic        irq_ext,
+
     output logic [31:0] pc_debug,
     output logic        trap
 );
-    typedef enum logic [2:0] {FETCH_REQ, FETCH_WAIT, EXEC, MEM_REQ, MEM_WAIT, HALT} state_t;
+    typedef enum logic [2:0] {FETCH_REQ, FETCH_WAIT, EXEC, MEM_REQ, MEM_WAIT, HALT, MULDIV_WAIT} state_t;
     state_t state;
 
     logic [31:0] regs [0:31];
@@ -47,6 +51,12 @@ module birthday_core (
     logic [31:0] csr_zimm, csr_src, csr_rdata, csr_wval;
     logic        csr_is_op, csr_do_read, csr_do_write, csr_ro, csr_valid, csr_illegal;
     logic [31:0] load_shifted;
+    logic [31:0] irq_pending;
+    logic        irq_take;
+    logic [3:0]  irq_code;
+    logic        is_m_op, md_start, md_done;
+    logic [31:0] md_y;
+    logic [4:0]  muldiv_rd_q;
     integer n;
 
     assign opcode = instr[6:0];
@@ -124,43 +134,47 @@ module birthday_core (
                 endcase
             end
             7'b0110011: begin                        // OP
-                case (funct3)
-                    3'b000: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 + rs2;
-                        else if (funct7 == 7'b0100000) alu_y = rs1 - rs2;
-                        else alu_illegal = 1'b1;
-                    end
-                    3'b001: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 << shamt_r;
-                        else alu_illegal = 1'b1;
-                    end
-                    3'b010: begin
-                        if (funct7 == 7'b0000000) alu_y = ($signed(rs1) < $signed(rs2)) ? 32'd1 : 32'd0;
-                        else alu_illegal = 1'b1;
-                    end
-                    3'b011: begin
-                        if (funct7 == 7'b0000000) alu_y = (rs1 < rs2) ? 32'd1 : 32'd0;
-                        else alu_illegal = 1'b1;
-                    end
-                    3'b100: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 ^ rs2;
-                        else alu_illegal = 1'b1;
-                    end
-                    3'b101: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 >> shamt_r;
-                        else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> shamt_r);
-                        else alu_illegal = 1'b1;
-                    end
-                    3'b110: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 | rs2;
-                        else alu_illegal = 1'b1;
-                    end
-                    3'b111: begin
-                        if (funct7 == 7'b0000000) alu_y = rs1 & rs2;
-                        else alu_illegal = 1'b1;
-                    end
-                    default: alu_illegal = 1'b1;
-                endcase
+                if (funct7 == 7'b0000001) begin
+                    alu_illegal = 1'b0;
+                end else begin
+                    case (funct3)
+                        3'b000: begin
+                            if (funct7 == 7'b0000000) alu_y = rs1 + rs2;
+                            else if (funct7 == 7'b0100000) alu_y = rs1 - rs2;
+                            else alu_illegal = 1'b1;
+                        end
+                        3'b001: begin
+                            if (funct7 == 7'b0000000) alu_y = rs1 << shamt_r;
+                            else alu_illegal = 1'b1;
+                        end
+                        3'b010: begin
+                            if (funct7 == 7'b0000000) alu_y = ($signed(rs1) < $signed(rs2)) ? 32'd1 : 32'd0;
+                            else alu_illegal = 1'b1;
+                        end
+                        3'b011: begin
+                            if (funct7 == 7'b0000000) alu_y = (rs1 < rs2) ? 32'd1 : 32'd0;
+                            else alu_illegal = 1'b1;
+                        end
+                        3'b100: begin
+                            if (funct7 == 7'b0000000) alu_y = rs1 ^ rs2;
+                            else alu_illegal = 1'b1;
+                        end
+                        3'b101: begin
+                            if (funct7 == 7'b0000000) alu_y = rs1 >> shamt_r;
+                            else if (funct7 == 7'b0100000) alu_y = $unsigned($signed(rs1) >>> shamt_r);
+                            else alu_illegal = 1'b1;
+                        end
+                        3'b110: begin
+                            if (funct7 == 7'b0000000) alu_y = rs1 | rs2;
+                            else alu_illegal = 1'b1;
+                        end
+                        3'b111: begin
+                            if (funct7 == 7'b0000000) alu_y = rs1 & rs2;
+                            else alu_illegal = 1'b1;
+                        end
+                        default: alu_illegal = 1'b1;
+                    endcase
+                end
             end
             7'b1100011: begin                        // BRANCH
                 case (funct3)
@@ -177,7 +191,23 @@ module birthday_core (
         endcase
     end
 
-    assign i_req_valid = (state == FETCH_REQ);
+    assign mip = {20'b0, irq_ext, 3'b0, irq_timer, 3'b0, irq_soft, 3'b0};
+    assign irq_pending = mip & mie;
+    assign irq_take = mstatus[3] && (irq_pending != 32'b0);
+
+    assign irq_code = irq_pending[11] ? 4'd11 :
+                      irq_pending[3]  ? 4'd3  : 4'd7;
+
+    assign is_m_op = (opcode == 7'b0110011) && (funct7 == 7'b0000001);
+    assign md_start = (state == EXEC) && is_m_op;
+
+    birthday_muldiv u_muldiv (
+        .clk(clk), .rst_n(rst_n),
+        .start(md_start), .op(funct3), .a(rs1), .b(rs2),
+        .done(md_done), .y(md_y)
+    );
+
+    assign i_req_valid = (state == FETCH_REQ) && !irq_take;
     assign i_req_addr = pc;
     assign d_req_valid = (state == MEM_REQ);
     assign d_req_write = mem_write_q;
@@ -190,7 +220,7 @@ module birthday_core (
         csr_rdata = 32'b0;
         case (csr_addr)
             12'h300: csr_rdata = mstatus;
-            12'h301: csr_rdata = 32'h4000_0100; // misa: RV32I
+            12'h301: csr_rdata = 32'h4000_1100; // misa: RV32IM
             12'h304: csr_rdata = mie;
             12'h305: csr_rdata = mtvec;
             12'h340: csr_rdata = mscratch;
@@ -233,7 +263,6 @@ module birthday_core (
             mepc <= 32'h0000_0000;
             mcause <= 32'h0000_0000;
             mtval <= 32'h0000_0000;
-            mip <= 32'h0000_0000;
             mcycle_cnt <= 64'd0;
             minstret_cnt <= 64'd0;
             mem_addr_q <= 0;
@@ -243,17 +272,33 @@ module birthday_core (
             load_rd_q <= 0;
             load_funct3_q <= 0;
             load_offset_q <= 0;
+            muldiv_rd_q <= 0;
             for (n = 0; n < 32; n = n + 1) regs[n] <= 0;
         end else begin
             regs[0] <= 0;
             mcycle_cnt <= mcycle_cnt + 64'd1;
             case (state)
-                FETCH_REQ: if (i_req_ready) state <= FETCH_WAIT;
+                FETCH_REQ: begin
+                    if (irq_take) begin
+                        mepc <= pc;
+                        mcause <= {1'b1, 27'b0, irq_code};
+                        mtval <= 32'b0;
+                        mstatus[7] <= mstatus[3];
+                        mstatus[3] <= 1'b0;
+                        pc <= {mtvec[31:2], 2'b00};
+                        state <= FETCH_REQ;
+                    end else if (i_req_ready) begin
+                        state <= FETCH_WAIT;
+                    end
+                end
                 FETCH_WAIT: if (i_resp_valid) begin instr <= i_resp_rdata; state <= EXEC; end
                 EXEC: begin
                     case (opcode)
                         7'b0110111, 7'b0010111, 7'b0010011, 7'b0110011: begin
-                            if (alu_illegal) begin
+                            if (is_m_op) begin
+                                muldiv_rd_q <= rd;
+                                state <= MULDIV_WAIT;
+                            end else if (alu_illegal) begin
                                 mepc <= pc;
                                 mcause <= 32'd2;
                                 mtval <= instr;
@@ -555,6 +600,22 @@ module birthday_core (
                         endcase
                     end else begin
                         minstret_cnt <= minstret_cnt + 64'd1;
+                        state <= FETCH_REQ;
+                    end
+                end
+                MULDIV_WAIT: begin
+                    if (irq_take) begin
+                        mepc <= pc;
+                        mcause <= {1'b1, 27'b0, irq_code};
+                        mtval <= 32'b0;
+                        mstatus[7] <= mstatus[3];
+                        mstatus[3] <= 1'b0;
+                        pc <= {mtvec[31:2], 2'b00};
+                        state <= FETCH_REQ;
+                    end else if (md_done) begin
+                        if (muldiv_rd_q != 0) regs[muldiv_rd_q] <= md_y;
+                        minstret_cnt <= minstret_cnt + 64'd1;
+                        pc <= pc_plus4;
                         state <= FETCH_REQ;
                     end
                 end

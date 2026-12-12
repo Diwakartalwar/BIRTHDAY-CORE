@@ -17,6 +17,10 @@ module tb_traps;
     logic imem_pending, dmem_pending;
     logic        pass_seen;
     logic [31:0] pass_val;
+    logic [2:0]  prev_state;
+    logic [31:0] seen_mcause [0:1];
+    logic [31:0] seen_mepc   [0:1];
+    integer      trap_count;
 
     birthday_soc dut (
         .clk(clk), .rst_n(rst_n),
@@ -27,7 +31,13 @@ module tb_traps;
         .dmem_req_write(dmem_req_write), .dmem_req_addr(dmem_req_addr),
         .dmem_req_wdata(dmem_req_wdata), .dmem_req_wstrb(dmem_req_wstrb),
         .dmem_resp_valid(dmem_resp_valid), .dmem_resp_rdata(dmem_resp_rdata),
+        .irq_timer(1'b0), .irq_soft(1'b0), .irq_ext(1'b0),
         .pc_debug(pc_debug), .trap(trap)
+    );
+
+    rv32i_cov u_cov (
+        .clk(clk), .rst_n(rst_n),
+        .state(dut.u_core.state), .instr(dut.u_core.instr)
     );
 
     assign imem_req_ready = !imem_pending;
@@ -38,6 +48,14 @@ module tb_traps;
     always_ff @(posedge clk) begin
         imem_resp_valid <= 0;
         dmem_resp_valid <= 0;
+        prev_state <= rst_n ? dut.u_core.state : 3'd0;
+        if (rst_n && (prev_state == 3'd2) && (dut.u_core.state == 3'd0) && (pc_debug == 32'h0000_0080)) begin
+            if (trap_count < 2) begin
+                seen_mcause[trap_count] <= dut.u_core.mcause;
+                seen_mepc[trap_count]   <= dut.u_core.mepc;
+            end
+            trap_count <= trap_count + 1;
+        end
         if (imem_req_valid && imem_req_ready) begin
             imem_pending <= 1;
             imem_pending_addr <= imem_req_addr;
@@ -75,6 +93,8 @@ module tb_traps;
         dmem_pending = 0;
         pass_seen = 0;
         pass_val = 0;
+        prev_state = 3'd0;
+        trap_count = 0;
         for (j = 0; j < 256; j = j + 1)
             mem[j] = 32'h0000_0000;
 
@@ -111,8 +131,19 @@ module tb_traps;
                    pc_debug, dut.u_core.mcause);
         if (pass_val !== 32'h0000_0001)
             $fatal(1, "Unexpected pass value: %h", pass_val);
+        if (trap_count !== 2)
+            $fatal(1, "Expected exactly 2 traps, got %0d", trap_count);
+        if (seen_mcause[0] !== 32'd2)
+            $fatal(1, "Trap 1 mcause mismatch: got %0d expected 2", seen_mcause[0]);
+        if (seen_mepc[0] !== 32'h0000_0008)
+            $fatal(1, "Trap 1 mepc mismatch: got %h expected 00000008", seen_mepc[0]);
+        if (seen_mcause[1] !== 32'd11)
+            $fatal(1, "Trap 2 mcause mismatch: got %0d expected 11", seen_mcause[1]);
+        if (seen_mepc[1] !== 32'h0000_000c)
+            $fatal(1, "Trap 2 mepc mismatch: got %h expected 0000000c", seen_mepc[1]);
 
-        $display("BIRTHDAY-CORE trap test PASSED. val=%h", pass_val);
+        $display("BIRTHDAY-CORE trap test PASSED. traps=%0d val=%h", trap_count, pass_val);
+        u_cov.report();
         $finish;
     end
 endmodule
