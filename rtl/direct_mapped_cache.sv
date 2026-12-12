@@ -48,6 +48,9 @@ module direct_mapped_cache #(
     logic [TAG_W-1:0]   tag_rdata_q;
     logic               hit;
 
+    logic [31:0]        resp_rdata_q;
+    logic               resp_valid_q, resp_err_q;
+
     logic               ram_rd_en;
     logic               tag_wr_en;
     logic [3:0]         data_wr_be;
@@ -55,17 +58,19 @@ module direct_mapped_cache #(
     integer i, k;
 
     assign req_index     = req_addr[INDEX_W+1:2];
-    assign req_ready     = (state == IDLE);
+    assign hit           = valid_array[index_q] && (tag_rdata_q == tag_q);
+    assign req_ready     = (state == IDLE) || ((state == LOOKUP) && !write_q && hit);
+    assign resp_valid    = resp_valid_q || ((state == LOOKUP) && !write_q && hit);
+    assign resp_err      = resp_valid_q ? resp_err_q : 1'b0;
+    assign resp_rdata    = resp_valid_q ? resp_rdata_q : data_rdata_q;
     assign mem_req_valid = (state == MISS_SEND) || (state == STORE_SEND);
     assign mem_req_write = (state == STORE_SEND);
     assign mem_req_addr  = {addr_q[31:2], 2'b00};
     assign mem_req_wdata = wdata_q;
     assign mem_req_wstrb = wstrb_q;
 
-    assign hit = valid_array[index_q] && (tag_rdata_q == tag_q);
-
     always_comb begin
-        ram_rd_en    = (state == IDLE) && req_valid;
+        ram_rd_en    = req_ready && req_valid;
         tag_wr_en    = 1'b0;
         data_wr_be   = 4'b0000;
         data_wr_data = 32'b0;
@@ -99,9 +104,9 @@ module direct_mapped_cache #(
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= IDLE;
-            resp_valid <= 1'b0;
-            resp_err <= 1'b0;
-            resp_rdata <= 32'b0;
+            resp_valid_q <= 1'b0;
+            resp_err_q <= 1'b0;
+            resp_rdata_q <= 32'b0;
             addr_q <= 32'b0;
             write_q <= 1'b0;
             wdata_q <= 32'b0;
@@ -111,11 +116,11 @@ module direct_mapped_cache #(
             for (i = 0; i < LINES; i = i + 1)
                 valid_array[i] <= 1'b0;
         end else begin
-            resp_valid <= 1'b0;
-            resp_err <= 1'b0;
+            resp_valid_q <= 1'b0;
+            resp_err_q <= 1'b0;
             case (state)
                 IDLE: begin
-                    if (req_valid && req_ready) begin
+                    if (req_valid) begin
                         addr_q  <= req_addr;
                         write_q <= req_write && !READ_ONLY;
                         wdata_q <= req_wdata;
@@ -129,9 +134,17 @@ module direct_mapped_cache #(
                     if (write_q) begin
                         state <= STORE_SEND;
                     end else if (hit) begin
-                        resp_rdata <= data_rdata_q;
-                        resp_valid <= 1'b1;
-                        state <= IDLE;
+                        if (req_valid) begin
+                            addr_q  <= req_addr;
+                            write_q <= req_write && !READ_ONLY;
+                            wdata_q <= req_wdata;
+                            wstrb_q <= req_wstrb;
+                            index_q <= req_index;
+                            tag_q   <= req_addr[31:INDEX_W+2];
+                            state   <= LOOKUP;
+                        end else begin
+                            state <= IDLE;
+                        end
                     end else begin
                         state <= MISS_SEND;
                     end
@@ -141,9 +154,9 @@ module direct_mapped_cache #(
                         if (mem_resp_valid) begin
                             if (!mem_resp_err)
                                 valid_array[index_q] <= 1'b1;
-                            resp_rdata <= mem_resp_rdata;
-                            resp_err <= mem_resp_err;
-                            resp_valid <= 1'b1;
+                            resp_rdata_q <= mem_resp_rdata;
+                            resp_err_q <= mem_resp_err;
+                            resp_valid_q <= 1'b1;
                             state <= IDLE;
                         end else begin
                             state <= MISS_WAIT;
@@ -154,9 +167,9 @@ module direct_mapped_cache #(
                     if (mem_resp_valid) begin
                         if (!mem_resp_err)
                             valid_array[index_q] <= 1'b1;
-                        resp_rdata <= mem_resp_rdata;
-                        resp_err <= mem_resp_err;
-                        resp_valid <= 1'b1;
+                        resp_rdata_q <= mem_resp_rdata;
+                        resp_err_q <= mem_resp_err;
+                        resp_valid_q <= 1'b1;
                         state <= IDLE;
                     end
                 end
@@ -165,9 +178,9 @@ module direct_mapped_cache #(
                         if (mem_resp_valid) begin
                             if (mem_resp_err)
                                 valid_array[index_q] <= 1'b0;
-                            resp_rdata <= 32'b0;
-                            resp_err <= mem_resp_err;
-                            resp_valid <= 1'b1;
+                            resp_rdata_q <= 32'b0;
+                            resp_err_q <= mem_resp_err;
+                            resp_valid_q <= 1'b1;
                             state <= IDLE;
                         end else begin
                             state <= STORE_WAIT;
@@ -178,9 +191,9 @@ module direct_mapped_cache #(
                     if (mem_resp_valid) begin
                         if (mem_resp_err)
                             valid_array[index_q] <= 1'b0;
-                        resp_rdata <= 32'b0;
-                        resp_err <= mem_resp_err;
-                        resp_valid <= 1'b1;
+                        resp_rdata_q <= 32'b0;
+                        resp_err_q <= mem_resp_err;
+                        resp_valid_q <= 1'b1;
                         state <= IDLE;
                     end
                 end
