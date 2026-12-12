@@ -74,6 +74,19 @@ after_fetch2:
     addi t1, zero, 5
     bne  t0, t1, fail
 
+    # 8. Upper tag alias check: same index & lower 8 tag bits as 132(s0)=0x00000484, upper 14 tag bits differ (0xFFFC0484)
+    lui  t2, 0xFFFC0
+    addi t2, t2, 0x484
+    lui  t3, 0x55AA3
+    addi t3, t3, 0x3CC
+    sw   t3, 0(t2)
+    lw   t4, 0(t2)
+    bne  t3, t4, fail
+    lui  t0, 0x0ABCD
+    addi t0, t0, 0x123
+    lw   t1, 132(s0)
+    bne  t0, t1, fail
+
     # Pass
     addi t0, zero, 1
     sw   t0, 0(s3)

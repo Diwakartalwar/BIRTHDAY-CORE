@@ -20,6 +20,7 @@ module tb_bus;
     logic [31:0] imem_resp_rdata_q;
     logic dmem_resp_valid_q, dmem_resp_err_q;
     logic [31:0] dmem_resp_rdata_q;
+    logic [31:0] hi_tag_word;
 
     logic same_cycle_mode;
     logic imem_is_err, dmem_is_load_err, dmem_is_store_err;
@@ -58,7 +59,7 @@ module tb_bus;
 
     assign dmem_resp_valid = same_cycle_mode ? (dmem_req_valid && dmem_req_ready) : dmem_resp_valid_q;
     assign dmem_resp_err   = same_cycle_mode ? (dmem_is_load_err || dmem_is_store_err) : dmem_resp_err_q;
-    assign dmem_resp_rdata = same_cycle_mode ? (dmem_is_load_err ? 32'hDEAD_BEEF : mem[dmem_req_addr[10:2]]) : dmem_resp_rdata_q;
+    assign dmem_resp_rdata = same_cycle_mode ? (dmem_is_load_err ? 32'hDEAD_BEEF : ((dmem_req_addr == 32'hFFFC_0484) ? hi_tag_word : mem[dmem_req_addr[10:2]])) : dmem_resp_rdata_q;
 
     integer j;
 
@@ -75,6 +76,10 @@ module tb_bus;
                     pass_val  <= dmem_req_wdata;
                 end else if (dmem_req_addr == 32'h1000_0004) begin
                     same_cycle_mode <= dmem_req_wdata[0];
+                end else if (dmem_req_addr == 32'hFFFC_0484) begin
+                    for (j = 0; j < 4; j = j + 1)
+                        if (dmem_req_wstrb[j])
+                            hi_tag_word[j*8 +: 8] <= dmem_req_wdata[j*8 +: 8];
                 end else if (dmem_req_addr[31:11] == 21'b0) begin
                     for (j = 0; j < 4; j = j + 1)
                         if (dmem_req_wstrb[j])
@@ -102,6 +107,10 @@ module tb_bus;
                         pass_val  <= dmem_req_wdata;
                     end else if (dmem_req_addr == 32'h1000_0004) begin
                         same_cycle_mode <= dmem_req_wdata[0];
+                    end else if (dmem_req_addr == 32'hFFFC_0484) begin
+                        for (j = 0; j < 4; j = j + 1)
+                            if (dmem_req_wstrb[j])
+                                hi_tag_word[j*8 +: 8] <= dmem_req_wdata[j*8 +: 8];
                     end else if (dmem_req_addr[31:11] == 21'b0) begin
                         for (j = 0; j < 4; j = j + 1)
                             if (dmem_req_wstrb[j])
@@ -113,7 +122,8 @@ module tb_bus;
                 dmem_resp_valid_q <= 1'b1;
                 dmem_resp_err_q   <= (!dmem_pending_write && dmem_pending_addr == 32'h2000_0000) ||
                                      (dmem_pending_write && dmem_pending_addr == 32'h2000_0004);
-                dmem_resp_rdata_q <= (dmem_pending_addr == 32'h2000_0000) ? 32'hDEAD_BEEF : mem[dmem_pending_addr[10:2]];
+                dmem_resp_rdata_q <= (dmem_pending_addr == 32'h2000_0000) ? 32'hDEAD_BEEF :
+                                     ((dmem_pending_addr == 32'hFFFC_0484) ? hi_tag_word : mem[dmem_pending_addr[10:2]]);
                 dmem_pending      <= 1'b0;
             end
         end
@@ -138,6 +148,7 @@ module tb_bus;
         same_cycle_mode = 1'b1;
         pass_seen = 0;
         pass_val = 0;
+        hi_tag_word = 0;
         for (j = 0; j < 512; j = j + 1)
             mem[j] = 32'h0000_0000;
         $readmemh("tb/prog_bus.hex", mem);

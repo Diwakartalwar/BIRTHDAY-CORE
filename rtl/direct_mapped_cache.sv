@@ -30,25 +30,71 @@ module direct_mapped_cache #(
     localparam integer INDEX_W = $clog2(LINES);
     localparam integer TAG_W   = 32 - INDEX_W - 2;
 
-    logic [31:0]        data_array [0:LINES-1];
-    logic [TAG_W-1:0]   tag_array  [0:LINES-1];
-    logic               valid_array[0:LINES-1];
+    (* ram_style = "block" *) logic [31:0]      data_array [0:LINES-1];
+    (* ram_style = "block" *) logic [TAG_W-1:0] tag_array  [0:LINES-1];
+    logic                                       valid_array[0:LINES-1];
 
-    typedef enum logic [2:0] {IDLE, MISS_SEND, MISS_WAIT, STORE_SEND, STORE_WAIT} state_t;
+    typedef enum logic [2:0] {IDLE, LOOKUP, MISS_SEND, MISS_WAIT, STORE_SEND, STORE_WAIT} state_t;
     state_t state;
 
     logic [31:0]        addr_q, wdata_q;
+    logic               write_q;
     logic [3:0]         wstrb_q;
     logic [INDEX_W-1:0] index_q;
     logic [TAG_W-1:0]   tag_q;
+
+    logic [INDEX_W-1:0] req_index;
+    logic [31:0]        data_rdata_q;
+    logic [TAG_W-1:0]   tag_rdata_q;
+    logic               hit;
+
+    logic               ram_rd_en;
+    logic               tag_wr_en;
+    logic [3:0]         data_wr_be;
+    logic [31:0]        data_wr_data;
     integer i, k;
 
-    assign req_ready = (state == IDLE);
+    assign req_index     = req_addr[INDEX_W+1:2];
+    assign req_ready     = (state == IDLE);
     assign mem_req_valid = (state == MISS_SEND) || (state == STORE_SEND);
     assign mem_req_write = (state == STORE_SEND);
     assign mem_req_addr  = {addr_q[31:2], 2'b00};
     assign mem_req_wdata = wdata_q;
     assign mem_req_wstrb = wstrb_q;
+
+    assign hit = valid_array[index_q] && (tag_rdata_q == tag_q);
+
+    always_comb begin
+        ram_rd_en    = (state == IDLE) && req_valid;
+        tag_wr_en    = 1'b0;
+        data_wr_be   = 4'b0000;
+        data_wr_data = 32'b0;
+
+        if (((state == MISS_SEND) && mem_req_ready && mem_resp_valid && !mem_resp_err) ||
+            ((state == MISS_WAIT) && mem_resp_valid && !mem_resp_err)) begin
+            tag_wr_en    = 1'b1;
+            data_wr_be   = 4'b1111;
+            data_wr_data = mem_resp_rdata;
+        end else if ((state == LOOKUP) && write_q && hit && !READ_ONLY) begin
+            data_wr_be   = wstrb_q;
+            data_wr_data = wdata_q;
+        end
+    end
+
+    // Synchronous-read, synchronous-write memories (no reset) for block RAM inference
+    always_ff @(posedge clk) begin
+        if (ram_rd_en) begin
+            data_rdata_q <= data_array[req_index];
+            tag_rdata_q  <= tag_array[req_index];
+        end
+        if (tag_wr_en) begin
+            tag_array[index_q] <= tag_q;
+        end
+        for (k = 0; k < 4; k = k + 1) begin
+            if (data_wr_be[k])
+                data_array[index_q][k*8 +: 8] <= data_wr_data[k*8 +: 8];
+        end
+    end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -57,6 +103,7 @@ module direct_mapped_cache #(
             resp_err <= 1'b0;
             resp_rdata <= 32'b0;
             addr_q <= 32'b0;
+            write_q <= 1'b0;
             wdata_q <= 32'b0;
             wstrb_q <= 4'b0;
             index_q <= '0;
@@ -70,36 +117,30 @@ module direct_mapped_cache #(
                 IDLE: begin
                     if (req_valid && req_ready) begin
                         addr_q  <= req_addr;
+                        write_q <= req_write && !READ_ONLY;
                         wdata_q <= req_wdata;
                         wstrb_q <= req_wstrb;
-                        index_q <= req_addr[INDEX_W+1:2];
+                        index_q <= req_index;
                         tag_q   <= req_addr[31:INDEX_W+2];
-
-                        if (req_write && !READ_ONLY) begin
-                            if (valid_array[req_addr[INDEX_W+1:2]] &&
-                                tag_array[req_addr[INDEX_W+1:2]] == req_addr[31:INDEX_W+2]) begin
-                                for (k = 0; k < 4; k = k + 1)
-                                    if (req_wstrb[k])
-                                        data_array[req_addr[INDEX_W+1:2]][k*8 +: 8] <= req_wdata[k*8 +: 8];
-                            end
-                            state <= STORE_SEND;
-                        end else if (valid_array[req_addr[INDEX_W+1:2]] &&
-                                     tag_array[req_addr[INDEX_W+1:2]] == req_addr[31:INDEX_W+2]) begin
-                            resp_rdata <= data_array[req_addr[INDEX_W+1:2]];
-                            resp_valid <= 1'b1;
-                        end else begin
-                            state <= MISS_SEND;
-                        end
+                        state   <= LOOKUP;
+                    end
+                end
+                LOOKUP: begin
+                    if (write_q) begin
+                        state <= STORE_SEND;
+                    end else if (hit) begin
+                        resp_rdata <= data_rdata_q;
+                        resp_valid <= 1'b1;
+                        state <= IDLE;
+                    end else begin
+                        state <= MISS_SEND;
                     end
                 end
                 MISS_SEND: begin
                     if (mem_req_ready) begin
                         if (mem_resp_valid) begin
-                            if (!mem_resp_err) begin
-                                data_array[index_q] <= mem_resp_rdata;
-                                tag_array[index_q] <= tag_q;
+                            if (!mem_resp_err)
                                 valid_array[index_q] <= 1'b1;
-                            end
                             resp_rdata <= mem_resp_rdata;
                             resp_err <= mem_resp_err;
                             resp_valid <= 1'b1;
@@ -111,11 +152,8 @@ module direct_mapped_cache #(
                 end
                 MISS_WAIT: begin
                     if (mem_resp_valid) begin
-                        if (!mem_resp_err) begin
-                            data_array[index_q] <= mem_resp_rdata;
-                            tag_array[index_q] <= tag_q;
+                        if (!mem_resp_err)
                             valid_array[index_q] <= 1'b1;
-                        end
                         resp_rdata <= mem_resp_rdata;
                         resp_err <= mem_resp_err;
                         resp_valid <= 1'b1;

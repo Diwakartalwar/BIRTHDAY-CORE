@@ -1,0 +1,4 @@
+read_verilog -sv "C:/developments/BIRTHDAY-CORE/rtl/birthday_core.sv" "C:/developments/BIRTHDAY-CORE/rtl/birthday_soc.sv" "C:/developments/BIRTHDAY-CORE/rtl/direct_mapped_cache.sv"
+hierarchy -check -top birthday_soc
+proc
+write_json netlist.json

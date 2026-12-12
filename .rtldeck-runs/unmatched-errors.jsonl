@@ -2,3 +2,10 @@
 {"timestamp":"2026-12-12T08:18:22.982Z","backend":"verilator","stream":"stderr","line":"%Error: Exiting due to 10 warning(s)"}
 {"timestamp":"2026-12-12T08:33:41.019Z","backend":"iverilog","stream":"stderr","line":"C:\\developments\\BIRTHDAY-CORE\\birthday_core.sv:1: error: 'birthday_core' has already been declared in this scope."}
 {"timestamp":"2026-12-12T08:33:41.025Z","backend":"iverilog","stream":"stderr","line":"C:\\developments\\BIRTHDAY-CORE\\birthday_core.sv:336: error: Module birthday_core was already declared here: C:\\developments\\BIRTHDAY-CORE\\rtl\\birthday_core.sv:1"}
+{"timestamp":"2026-12-12T13:12:33.250Z","backend":"iverilog","stream":"stderr","line":"C:\\developments\\BIRTHDAY-CORE\\rtl\\birthday_core.sv:209: error: Unknown module type: birthday_muldiv"}
+{"timestamp":"2026-12-12T13:12:33.250Z","backend":"iverilog","stream":"stderr","line":"C:\\developments\\BIRTHDAY-CORE\\tb\\tb_smoke.sv:33: error: Unknown module type: rv32i_cov"}
+{"timestamp":"2026-12-12T13:12:33.261Z","backend":"iverilog","stream":"stderr","line":"4 error(s) during elaboration."}
+{"timestamp":"2026-12-12T13:12:39.389Z","backend":"yosys","stream":"stderr","line":"ERROR: Module `\\birthday_muldiv' referenced in module `\\birthday_core' in cell `\\u_muldiv' is not part of the design."}
+{"timestamp":"2026-12-12T13:12:49.222Z","backend":"iverilog","stream":"stderr","line":"C:\\developments\\BIRTHDAY-CORE\\rtl\\birthday_core.sv:209: error: Unknown module type: birthday_muldiv"}
+{"timestamp":"2026-12-12T13:12:49.222Z","backend":"iverilog","stream":"stderr","line":"C:\\developments\\BIRTHDAY-CORE\\tb\\tb_smoke.sv:33: error: Unknown module type: rv32i_cov"}
+{"timestamp":"2026-12-12T13:12:49.222Z","backend":"iverilog","stream":"stderr","line":"4 error(s) during elaboration."}
