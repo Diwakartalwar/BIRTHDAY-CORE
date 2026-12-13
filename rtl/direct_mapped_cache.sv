@@ -62,7 +62,9 @@ module direct_mapped_cache #(
     assign req_ready     = (state == IDLE) || ((state == LOOKUP) && !write_q && hit);
     assign resp_valid    = resp_valid_q || ((state == LOOKUP) && !write_q && hit);
     assign resp_err      = resp_valid_q ? resp_err_q : 1'b0;
-    assign resp_rdata    = resp_valid_q ? resp_rdata_q : data_rdata_q;
+    assign resp_rdata = resp_valid ?
+                    (resp_valid_q ? resp_rdata_q : data_rdata_q)
+                    : 32'b0;
     assign mem_req_valid = (state == MISS_SEND) || (state == STORE_SEND);
     assign mem_req_write = (state == STORE_SEND);
     assign mem_req_addr  = {addr_q[31:2], 2'b00};
