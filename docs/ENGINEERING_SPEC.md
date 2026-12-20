@@ -1,121 +1,181 @@
-# BIRTHDAY-CORE Engineering Specification — Rev 0.1
+# BIRTHDAY-CORE Engineering Specification — Rev 0.2 (5-Stage Pipeline Baseline)
 
 ## 1. Product intent
 
 BIRTHDAY-CORE is an open, compact 32-bit RISC-V microcontroller-class CPU
-baseline intended to become an ASIC implementation after verification and
-physical-design work. The first milestone prioritizes correctness, inspectable
-RTL, and a clean integration boundary over peak throughput.
+baseline intended to evolve toward an ASIC implementation after verification
+and physical-design work. This revision reflects the current `speed1` branch
+RTL: a 5-stage in-order RV32IM pipeline with machine-mode CSRs/interrupts, a
+memory-mapped timer, and 4 KiB direct-mapped BRAM-inferred L1 caches.
 
-## 2. Top-level targets
+## 2. Top-level attributes
 
-| Attribute | Rev 0.1 target |
+| Attribute | Current baseline (`speed1`) |
 |---|---|
-| ISA | RV32I integer base, no C extension |
+| ISA | RV32IM + Zicsr + Zifencei (no C extension) |
 | XLEN | 32 |
 | Issue | Single issue, in order |
-| Execution | Multi-cycle FSM |
-| Register file | 32 x 32-bit, x0 hardwired zero |
-| I-cache | 1 KiB, direct mapped, 4-byte line |
-| D-cache | 1 KiB, direct mapped, 4-byte line, write-through |
+| Execution | 5-stage pipeline (`IF`, `ID`, `EX`, `MEM`, `WB`) |
+| Register file | 32 x 32-bit, `x0` hardwired zero |
+| MULDIV | Iterative 32-cycle RV32M unit (`birthday_muldiv`) |
+| I-cache | 4 KiB (1024 x 32-bit), direct-mapped, 4-byte line, read-only, `invalidate` port |
+| D-cache | 4 KiB (1024 x 32-bit), direct-mapped, 4-byte line, write-through, no write allocate |
+| Cache timing | Synchronous-read/write arrays (`ram_style = "block"`), 1-cycle back-to-back read hits in `LOOKUP` |
 | External memory | Separate I and D request/response ports |
+| Built-in device | CLINT-style timer at `0x0200_xxxx` (`mtimecmp`, `mtime`) |
 | Reset | Active-low asynchronous reset |
-| Clock target | 700 MHz (1.4286 ns period), unproven |
+| Clock constraint | 100 MHz (`10.000 ns` period, `0.200 ns` uncertainty) in `constraints/clock.sdc` |
 | RTL | SystemVerilog |
 | Endianness | Little-endian |
-| Alignment | Misaligned halfword/word accesses trap |
+| Alignment | Misaligned instruction targets and halfword/word data accesses trap |
 
 ## 3. Microarchitecture
 
-The core uses a finite-state machine:
-1. `FETCH_REQ`: request instruction at PC.
-2. `FETCH_WAIT`: wait for I-cache response.
-3. `EXEC`: decode and execute one instruction; update PC or launch data access.
-4. `MEM_REQ`: request load/store from D-cache.
-5. `MEM_WAIT`: wait for D-cache completion; perform load writeback.
-6. `HALT`: sticky trap state.
+### 3.1 Pipeline stages
 
-This design has no pipeline hazards because only one instruction is in flight.
-Its throughput is lower than a pipelined implementation. This is deliberate for
-the first correctness milestone. A later Rev 1.x can pipeline the core after
-the cache protocol and ISA tests are stable.
+1. **IF**: Issues instruction fetch requests to `u_icache`, increments `if_pc`,
+   and manages an in-flight request skid buffer and poison flag
+   (`if_req_poison_q`) so responses from flushed fetches are discarded.
+2. **ID**: Decodes opcode/fields/immediates, performs register file read with
+   WB bypass, detects load-use hazards, and enforces serializing drain for
+   `SYSTEM` instructions and `FENCE.I`.
+3. **EX**: Performs EX/MEM and WB forwarding, ALU execution, branch/jump
+   target calculation and alignment checks, CSR decode/read/modify computation,
+   `birthday_muldiv` launch/wait, and issues D-cache requests (`d_req_*`).
+4. **MEM**: Single commit point. Waits for D-cache response on memory ops,
+   aligns/extends load data, handles bus error traps, commits architectural
+   register writes and `minstret`, and drives trap entry (`mepc`, `mcause`,
+   `mtval`, `mstatus`).
+5. **WB**: Holds committed writeback data for forwarding into `ID` and `EX`.
 
-## 4. ISA coverage
+A small control FSM (`CTRL_RUN`, `CTRL_IRQ_DRAIN`, `CTRL_IRQ_WAIT`,
+`CTRL_TRAP_ENTRY`) coordinates precise trap entry and interrupt draining.
+Compatibility observability signals (`state`, `pc`, `instr`) are maintained
+for testbenches and `tb/rv32i_cov.sv`.
 
-Implemented instruction families:
-- LUI, AUIPC
-- JAL, JALR
-- BEQ, BNE, BLT, BGE, BLTU, BGEU
-- LB, LH, LW, LBU, LHU
-- SB, SH, SW
-- ADDI, SLTI, SLTIU, XORI, ORI, ANDI, SLLI, SRLI, SRAI
-- ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND
-- FENCE as a no-op
+### 3.2 Hazards, stalls, and flushes
 
-ECALL, EBREAK, unsupported opcodes, and unsupported SYSTEM operations trap.
-This is not a privileged architecture implementation and does not claim full
-platform compliance.
+- **Data forwarding**: `MEM -> EX` (non-load), `WB -> EX`, and `WB -> ID`.
+  During multi-cycle `EX`/`MEM` stalls, forwarded operands are latched into
+  `ex_rs1_val`/`ex_rs2_val` so they are not lost when `WB` clears.
+- **Load-use stall**: 1-cycle bubble inserted in `EX` when `ID` consumes the
+  destination register of a load in `EX`.
+- **Serializing drain**: `SYSTEM` ops and `FENCE.I` stall in `ID` until `EX`,
+  `MEM`, and `WB` are empty.
+- **MULDIV stall**: `ex_md_busy` stalls `EX` until `birthday_muldiv` completes.
+- **Redirects and flushes**: Taken branches, `JAL`/`JALR`, `FENCE.I`, `MRET`,
+  CSR ops, traps, and interrupts flush younger stages and poison any
+  outstanding I-cache fetch.
+
+## 4. ISA, CSR, and interrupt coverage
+
+### 4.1 Instructions
+
+- **RV32I**: `LUI`, `AUIPC`, `JAL`, `JALR`, `BEQ`, `BNE`, `BLT`, `BGE`,
+  `BLTU`, `BGEU`, `LB`, `LH`, `LW`, `LBU`, `LHU`, `SB`, `SH`, `SW`, `ADDI`,
+  `SLTI`, `SLTIU`, `XORI`, `ORI`, `ANDI`, `SLLI`, `SRLI`, `SRAI`, `ADD`, `SUB`,
+  `SLL`, `SLT`, `SLTU`, `XOR`, `SRL`, `SRA`, `OR`, `AND`.
+- **RV32M**: `MUL`, `MULH`, `MULHSU`, `MULHU`, `DIV`, `DIVU`, `REM`, `REMU`.
+- **Ordering**: `FENCE` (pipeline NOP), `FENCE.I` (flushes pipeline and asserts
+  `icache_inv`).
+- **System**: `ECALL`, `EBREAK`, `MRET`, `WFI`, `CSRRW`, `CSRRS`, `CSRRC`,
+  `CSRRWI`, `CSRRSI`, `CSRRCI`.
+
+### 4.2 Machine-mode CSRs
+
+| Address | CSR | Notes |
+|---|---|---|
+| `0x300` | `mstatus` | Masked to `MIE`/`MPIE` (`0x0000_0088`) |
+| `0x301` | `misa` | Read-only `0x4000_1100` (RV32IM) |
+| `0x304` | `mie` | Masked to `MSIE`/`MTIE`/`MEIE` (`0x0000_0888`) |
+| `0x305` | `mtvec` | Word-aligned direct-mode base |
+| `0x340` | `mscratch` | Read/write |
+| `0x341` | `mepc` | Word-aligned |
+| `0x342` | `mcause` | Read/write |
+| `0x343` | `mtval` | Read/write |
+| `0x344` | `mip` | Read-only view of `irq_ext`, `irq_timer`, `irq_soft` |
+| `0xB00`/`0xC00` | `mcycle` / `cycle` | Low 32 bits (`0xB00` writable) |
+| `0xB80`/`0xC80` | `mcycleh` / `cycleh` | High 32 bits (`0xB80` writable) |
+| `0xB02`/`0xC02` | `minstret` / `instret` | Low 32 bits (`0xB02` writable) |
+| `0xB82`/`0xC82` | `minstreth` / `instreth` | High 32 bits (`0xB82` writable) |
+| `0xF11`–`0xF14` | ID CSRs | Read-only `0x0000_0000` |
+
+### 4.3 Interrupts and memory-mapped timer
+
+`birthday_soc` decodes `0x0200_xxxx` directly (bypassing `u_dcache`) for a
+64-bit CLINT-style timer:
+- `0x0200_4000` / `0x0200_4004`: `mtimecmp` (low / high)
+- `0x0200_BFF8` / `0x0200_BFFC`: `mtime` (low / high)
+
+`timer_irq = (mtime >= mtimecmp)` is ORed with external `irq_timer`. Priority
+in `birthday_core` is external (`11`), software (`3`), timer (`7`).
 
 ## 5. Cache organization
 
-Both caches are direct-mapped and contain 256 words (1 KiB total each).
-Address mapping:
-- byte offset: `addr[1:0]` (word accesses use all four bytes)
-- index: `addr[9:2]`
-- tag: `addr[31:10]`
+Both `u_icache` and `u_dcache` instantiate `direct_mapped_cache #(.LINES(1024))`
+(4 KiB each, 4-byte line):
+- Byte offset: `addr[1:0]`
+- Index: `addr[11:2]`
+- Tag: `addr[31:12]`
 
-The I-cache is read-only. The D-cache is write-through:
-- Read hit: return cached word.
-- Read miss: issue backing-memory read, fill line, return word.
-- Store hit: update selected bytes in cache and forward write to memory.
-- Store miss: forward write to memory without allocating a line.
+Behavior:
+- **Read hit**: Returns cached word in `LOOKUP` (`resp_valid` asserted with
+  `req_ready`, allowing back-to-back 1-cycle read hits).
+- **Read miss**: Transitions `LOOKUP -> MISS_SEND -> (MISS_WAIT) -> IDLE`,
+  fills line on `!mem_resp_err`, returns word.
+- **Store hit**: Updates selected bytes in `data_array` and writes through to
+  backing memory (`STORE_SEND -> (STORE_WAIT) -> IDLE`).
+- **Store miss**: Writes through without allocating. On `mem_resp_err`, the
+  indexed valid bit is cleared.
+- **Invalidate**: Asserting `invalidate` clears `valid_array`.
 
-The backing-memory response protocol is decoupled: request acceptance and
-response may occur on different cycles. The SoC has separate I/D memory ports.
-A real integration must define arbitration, ordering, reset contents, and
-interaction with DMA or other bus masters.
+`data_array` and `tag_array` are synchronous-read/write without reset so synthesis
+tools can infer block RAM; `valid_array` is a packed 1024-bit async-reset vector.
 
-## 6. Exceptions and limitations
+## 6. Verification and benchmarking
 
-`trap` is a sticky output and the core enters HALT. The current interface does
-not yet expose a machine-readable `mcause`, `mepc`, or trap vector. No interrupt
-controller, privilege levels, PMP, MMU, atomics, debug, performance counters,
-or formal RISC-V compliance claim is included.
+- **Directed suite (`run_tests.bat`)**: Self-tests `tools/asm.py`, assembles
+  directed programs, and runs `tb_smoke`, `tb_traps`, `tb_rv32i_a`,
+  `tb_rv32i_b`, `tb_irq`, `tb_m`, `tb_bus`, and `tb_csr` under Icarus Verilog
+  with `tb/rv32i_cov.sv`.
+- **Architectural tests (`tools/run_riscv_tests.py`)**: Builds and runs
+  `rv32ui-p-*`, `rv32um-p-*`, and `rv32mi-p-*` from `third_party/riscv-tests`
+  via `tb/tb_riscv_tests.sv`.
+- **Dhrystone profiler (`tb/tb_dhrystone.sv`)**: Runs Dhrystone with a 256 KiB
+  RAM, HTIF console output, I/D cache hit/miss counters, and mutually-exclusive
+  cycle-cause attribution.
 
-## 7. 700 MHz feasibility
+## 7. Known RTL issues and limitations
 
-700 MHz corresponds to 1.4286 ns. Feasibility cannot be established from RTL
-alone. Required evidence:
-- selected foundry process and standard-cell library,
-- SRAM macro timing models,
-- synthesis constraints and operating corners,
-- post-placement and post-route STA,
-- clock-tree synthesis and extracted parasitics,
-- IR-drop, electromigration, DRC and LVS signoff.
+- **`d_req_ready` is ignored**: `birthday_core` declares `d_req_ready` as an
+  input but never checks it in `d_issue_en` or `stall_mem`. Any backpressuring
+  data memory/arbiter can drop requests and deadlock.
+- **Mid-MULDIV IRQ fast-path double-commit**: If a valid `MEM` instruction
+  commits on the same cycle an M-op finishes in `EX` with `irq_take` asserted,
+  two non-blocking increments to `minstret_cnt` only add 1 instead of 2, and
+  `wb_valid`/`wb_rd`/`wb_wdata` from `EX` overwrite those from `MEM`.
+- **Cross-cache combinational path**: `u_dcache.hit -> d_resp_valid ->
+  stall_mem -> stall_id -> stall_if -> i_req_valid -> u_icache.ram_rd_en`.
+  Combined with the 1024-bit async-reset `valid_array` mux, this is a primary
+  timing/area optimization target.
+- **Over-serialization of CSR reads**: All `SYSTEM` instructions drain the
+  entire pipeline, including read-only CSR reads (e.g., `mcycle`).
+- **Missing features**: No MMU/virtual memory, U/S privilege modes, atomics,
+  compressed ISA, floating point, debug module, L2/L3 caches, or multi-core
+  coherency.
+- **ASIC signoff**: Behavioral/BRAM-inferred arrays must be replaced with
+  characterized foundry SRAM macros for tape-out. Multi-corner STA, CDC/RDC,
+  DFT, DRC, and LVS have not been run.
 
-The present FSM architecture is a functional baseline, not a frequency-optimized
-microarchitecture. The asynchronous read behavior of the behavioral cache
-arrays may map to flops/muxes and become a critical path. For ASIC use, infer or
-instantiate foundry SRAMs with a defined synchronous latency and redesign the
-cache controller accordingly.
+## 8. Roadmap
 
-## 8. Verification exit criteria before tape-out
-
-1. Compile/lint with at least two independent SystemVerilog toolchains.
-2. Directed tests for every implemented opcode and every load/store size.
-3. Random instruction testing against a trusted RV32I reference model.
-4. RISC-V architectural tests where applicable.
-5. Assertions for cache request stability, response ordering, x0 invariance,
-   legal state transitions, and no duplicate side effects.
-6. Formal checks for control FSMs and cache protocol.
-7. Gate-level simulation with timing models.
-8. Synthesis, STA, CDC/reset review, DFT, scan insertion, ATPG, DRC/LVS.
-
-## 9. Revision roadmap
-
-- Rev 0.1: functional FSM core, separate direct-mapped caches, smoke test.
-- Rev 0.2: full directed ISA regression, assertions, formal protocol checks.
-- Rev 0.3: SRAM macro wrappers, bus adaptation, machine trap CSRs.
-- Rev 0.4: synthesis/PPA baseline and timing optimization.
-- Rev 1.0: pipelined implementation only after reference-model equivalence.
-- Rev 2.0: physical-design and signoff candidate for a named process.
+- Rev 0.1 (complete): Functional multi-cycle RV32I FSM core and 1 KiB caches.
+- Rev 0.2 (current): 5-stage RV32IM pipeline, Zicsr/Zifencei, M-mode traps and
+  interrupts, CLINT-style timer, 4 KiB BRAM-inferred caches, `riscv-tests`, and
+  Dhrystone cycle profiler.
+- Rev 0.3 (planned): Fix `d_req_ready` backpressure and MULDIV IRQ fast-path,
+  break cross-cache critical path, add SVA/formal checks, and replace cache
+  arrays with SRAM wrappers.
+- Rev 1.0+ (planned): See `.kilo/plans/1797152640932-birthday-core-evolution.md`
+  for the longer-term multi-core and cache-hierarchy proposal (note: target
+  frequency vs. process node still requires reconciliation).
