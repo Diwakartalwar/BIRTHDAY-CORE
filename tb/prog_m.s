@@ -3,9 +3,9 @@
     addi s0, zero, 0x400          # RAM data base
     lui  s3, 0x10000              # MMIO: 0(s3)=pass/fail, 8(s3)=clear irq_ext
 
-    # 1. Verify misa = 0x40001100 (RV32IM)
+    # 1. Verify misa = 0x40001101 (RV32IMA)
     lui  t0, 0x40001
-    addi t0, t0, 0x100
+    addi t0, t0, 0x101
     csrrs t1, misa, zero
     bne  t0, t1, fail
 

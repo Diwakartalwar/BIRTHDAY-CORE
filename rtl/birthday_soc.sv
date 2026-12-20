@@ -1,5 +1,8 @@
 `timescale 1ns/1ps
-module birthday_soc (
+module birthday_soc #(
+    parameter logic [31:0] HART_ID = 32'd0,
+    parameter integer      ENABLE_SNOOP = 0
+) (
     input logic clk,
     input logic rst_n,
 
@@ -16,9 +19,15 @@ module birthday_soc (
     output logic [31:0] dmem_req_addr,
     output logic [31:0] dmem_req_wdata,
     output logic [3:0]  dmem_req_wstrb,
+    output logic        dmem_req_is_lr,
+    output logic        dmem_req_is_sc,
+    output logic        dmem_req_lock,
     input  logic        dmem_resp_valid,
     input  logic        dmem_resp_err,
     input  logic [31:0] dmem_resp_rdata,
+
+    input  logic        snoop_inv_valid,
+    input  logic [31:0] snoop_inv_addr,
 
     input  logic        irq_timer,
     input  logic        irq_soft,
@@ -30,8 +39,10 @@ module birthday_soc (
     logic ic_req_valid, ic_req_ready, ic_resp_valid, ic_resp_err, icache_inv;
     logic [31:0] ic_req_addr, ic_resp_rdata;
     logic dc_req_valid, dc_req_ready, dc_req_write, dc_resp_valid, dc_resp_err;
+    logic dc_req_bypass, dc_req_is_lr, dc_req_is_sc, dc_req_lock;
     logic [31:0] dc_req_addr, dc_req_wdata, dc_resp_rdata;
     logic [3:0] dc_req_wstrb;
+    logic dcache_snoop_valid;
 
     logic dcache_req_valid, dcache_req_ready, dcache_resp_valid, dcache_resp_err;
     logic [31:0] dcache_resp_rdata;
@@ -46,11 +57,13 @@ module birthday_soc (
     logic ic_mem_req_valid, ic_mem_req_ready, ic_mem_resp_valid, ic_mem_resp_err;
     logic [31:0] ic_mem_req_addr, ic_mem_resp_rdata;
     logic dc_mem_req_valid, dc_mem_req_ready, dc_mem_req_write, dc_mem_resp_valid, dc_mem_resp_err;
+    logic dc_mem_req_is_lr, dc_mem_req_is_sc, dc_mem_req_lock;
     logic [31:0] dc_mem_req_addr, dc_mem_req_wdata, dc_mem_resp_rdata;
     logic [3:0] dc_mem_req_wstrb;
 
-    assign is_dev_addr = (dc_req_addr[31:16] == 16'h0200);
-    assign timer_irq = (mtime >= mtimecmp);
+    assign is_dev_addr        = (dc_req_addr[31:16] == 16'h0200);
+    assign timer_irq          = (mtime >= mtimecmp);
+    assign dcache_snoop_valid = (ENABLE_SNOOP != 0) ? snoop_inv_valid : 1'b0;
 
     assign dcache_req_valid = dc_req_valid && !is_dev_addr;
     assign dc_req_ready = is_dev_addr ? 1'b1 : dcache_req_ready;
@@ -107,12 +120,14 @@ module birthday_soc (
         end
     end
 
-    birthday_core u_core (
+    birthday_core #(.HART_ID(HART_ID)) u_core (
         .clk(clk), .rst_n(rst_n),
         .i_req_valid(ic_req_valid), .i_req_ready(ic_req_ready), .i_req_addr(ic_req_addr),
         .i_resp_valid(ic_resp_valid), .i_resp_err(ic_resp_err), .i_resp_rdata(ic_resp_rdata),
         .d_req_valid(dc_req_valid), .d_req_ready(dc_req_ready), .d_req_write(dc_req_write),
         .d_req_addr(dc_req_addr), .d_req_wdata(dc_req_wdata), .d_req_wstrb(dc_req_wstrb),
+        .d_req_bypass(dc_req_bypass), .d_req_is_lr(dc_req_is_lr),
+        .d_req_is_sc(dc_req_is_sc), .d_req_lock(dc_req_lock),
         .d_resp_valid(dc_resp_valid), .d_resp_err(dc_resp_err), .d_resp_rdata(dc_resp_rdata),
         .icache_inv(icache_inv),
         .irq_timer(irq_timer | timer_irq), .irq_soft(irq_soft), .irq_ext(irq_ext),
@@ -122,22 +137,30 @@ module birthday_soc (
     direct_mapped_cache #(.LINES(1024), .READ_ONLY(1)) u_icache (
         .clk(clk), .rst_n(rst_n),
         .req_valid(ic_req_valid), .req_ready(ic_req_ready), .req_write(1'b0),
-        .req_addr(ic_req_addr), .req_wdata(32'b0), .req_wstrb(4'b0), .invalidate(icache_inv),
+        .req_addr(ic_req_addr), .req_wdata(32'b0), .req_wstrb(4'b0),
+        .req_bypass(1'b0), .req_is_lr(1'b0), .req_is_sc(1'b0), .req_lock(1'b0),
+        .invalidate(icache_inv), .snoop_inv_valid(1'b0), .snoop_inv_addr(32'b0),
         .resp_valid(ic_resp_valid), .resp_err(ic_resp_err), .resp_rdata(ic_resp_rdata),
         .mem_req_valid(ic_mem_req_valid), .mem_req_ready(ic_mem_req_ready),
         .mem_req_write(), .mem_req_addr(ic_mem_req_addr), .mem_req_wdata(),
-        .mem_req_wstrb(), .mem_resp_valid(ic_mem_resp_valid), .mem_resp_err(ic_mem_resp_err),
+        .mem_req_wstrb(), .mem_req_is_lr(), .mem_req_is_sc(), .mem_req_lock(),
+        .mem_resp_valid(ic_mem_resp_valid), .mem_resp_err(ic_mem_resp_err),
         .mem_resp_rdata(ic_mem_resp_rdata)
     );
 
     direct_mapped_cache #(.LINES(1024), .READ_ONLY(0)) u_dcache (
         .clk(clk), .rst_n(rst_n),
         .req_valid(dcache_req_valid), .req_ready(dcache_req_ready), .req_write(dc_req_write),
-        .req_addr(dc_req_addr), .req_wdata(dc_req_wdata), .req_wstrb(dc_req_wstrb), .invalidate(1'b0),
+        .req_addr(dc_req_addr), .req_wdata(dc_req_wdata), .req_wstrb(dc_req_wstrb),
+        .req_bypass(dc_req_bypass), .req_is_lr(dc_req_is_lr),
+        .req_is_sc(dc_req_is_sc), .req_lock(dc_req_lock),
+        .invalidate(1'b0), .snoop_inv_valid(dcache_snoop_valid), .snoop_inv_addr(snoop_inv_addr),
         .resp_valid(dcache_resp_valid), .resp_err(dcache_resp_err), .resp_rdata(dcache_resp_rdata),
         .mem_req_valid(dc_mem_req_valid), .mem_req_ready(dc_mem_req_ready),
         .mem_req_write(dc_mem_req_write), .mem_req_addr(dc_mem_req_addr),
         .mem_req_wdata(dc_mem_req_wdata), .mem_req_wstrb(dc_mem_req_wstrb),
+        .mem_req_is_lr(dc_mem_req_is_lr), .mem_req_is_sc(dc_mem_req_is_sc),
+        .mem_req_lock(dc_mem_req_lock),
         .mem_resp_valid(dc_mem_resp_valid), .mem_resp_err(dc_mem_resp_err),
         .mem_resp_rdata(dc_mem_resp_rdata)
     );
@@ -154,6 +177,9 @@ module birthday_soc (
     assign dmem_req_addr = dc_mem_req_addr;
     assign dmem_req_wdata = dc_mem_req_wdata;
     assign dmem_req_wstrb = dc_mem_req_wstrb;
+    assign dmem_req_is_lr = dc_mem_req_is_lr;
+    assign dmem_req_is_sc = dc_mem_req_is_sc;
+    assign dmem_req_lock  = dc_mem_req_lock;
     assign dc_mem_req_ready = dmem_req_ready;
     assign dc_mem_resp_valid = dmem_resp_valid;
     assign dc_mem_resp_err = dmem_resp_err;

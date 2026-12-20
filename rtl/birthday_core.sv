@@ -1,5 +1,7 @@
 `timescale 1ns/1ps
-module birthday_core (
+module birthday_core #(
+    parameter logic [31:0] HART_ID = 32'd0
+) (
     input  logic        clk,
     input  logic        rst_n,
     output logic        i_req_valid,
@@ -15,6 +17,10 @@ module birthday_core (
     output logic [31:0] d_req_addr,
     output logic [31:0] d_req_wdata,
     output logic [3:0]  d_req_wstrb,
+    output logic        d_req_bypass,
+    output logic        d_req_is_lr,
+    output logic        d_req_is_sc,
+    output logic        d_req_lock,
     input  logic        d_resp_valid,
     input  logic        d_resp_err,
     input  logic [31:0] d_resp_rdata,
@@ -39,6 +45,9 @@ module birthday_core (
     typedef enum logic [1:0] {CTRL_RUN, CTRL_IRQ_DRAIN, CTRL_IRQ_WAIT, CTRL_TRAP_ENTRY} ctrl_t;
     ctrl_t ctrl_state;
 
+    typedef enum logic [1:0] {AMO_IDLE, AMO_RD_WAIT, AMO_WR_SEND, AMO_ERR} amo_t;
+    amo_t amo_state;
+
     // Architectural state
     logic [31:0] regs [0:31];
     logic [31:0] mstatus, mie, mtvec, mscratch, mepc, mcause, mtval, mip;
@@ -57,10 +66,13 @@ module birthday_core (
     logic        irq_take;
     logic [3:0]  irq_code;
 
-    // IF stage + I-cache epoch/poison + skid buffer
-    logic [31:0] if_pc, if_req_pc_q, if_skid_pc, if_skid_data;
+    // IF stage + I-cache epoch/poison + 2-entry skid FIFO (breaks cross-cache stall path)
+    logic [31:0] if_pc, if_req_pc_q;
+    logic [31:0] if_skid0_pc, if_skid0_data, if_skid1_pc, if_skid1_data;
+    logic        if_skid0_err, if_skid1_err;
+    logic [1:0]  if_skid_cnt;
     logic        if_outstanding, if_req_poison_q;
-    logic        if_skid_valid, if_skid_err;
+    logic        if_skid_valid, if_resp_good;
     logic        if_issue;
 
     // ID stage
@@ -91,6 +103,10 @@ module birthday_core (
     logic        ex_is_m_op, md_start, md_done, ex_md_busy, md_busy_q, md_done_q;
     logic [31:0] md_y, md_y_q;
     logic        ex_is_load, ex_is_store, ex_is_mem;
+    logic        ex_is_amo, ex_is_lr, ex_is_sc, ex_is_amo_rmw, ex_amo_busy;
+    logic        ex_mem_bypass, ex_mem_lock;
+    logic [4:0]  ex_amo_funct5;
+    logic [31:0] amo_old_q, ex_amo_new;
     logic [3:0]  ex_mem_wstrb;
     logic [31:0] ex_mem_wdata, mem_lb_sext, mem_lh_sext, mem_lb_zext, mem_lh_zext, mtvec_base;
     logic [1:0]  ex_eff_off;
@@ -109,7 +125,7 @@ module birthday_core (
     logic [31:0] ex_next_pc;
 
     // EX/MEM pipeline registers
-    logic        mem_valid, mem_is_mem, mem_is_store, mem_rf_we, mem_trap;
+    logic        mem_valid, mem_is_mem, mem_is_store, mem_is_sc, mem_is_lock, mem_rf_we, mem_trap;
     logic        mem_wr_minstret_lo, mem_wr_minstret_hi;
     logic [31:0] mem_pc, mem_instr, mem_alu_res, mem_addr, mem_mcause, mem_mtval, mem_next_pc, mem_csr_wval;
     logic [4:0]  mem_rd;
@@ -127,7 +143,7 @@ module birthday_core (
     logic [31:0] mem_final_mcause, mem_final_mtval;
 
     // Stall & control signals
-    logic        stall_mem, stall_ex, load_use_stall, serial_drain_stall;
+    logic        stall_mem, stall_ex, load_use_stall, serial_drain_stall, d_issue_stall;
     logic        stall_id, stall_if;
     logic        flush_if_pipe, trap_commit, ex_redirect_now;
     logic        any_redirect, d_issue_en;
@@ -169,17 +185,21 @@ module birthday_core (
             7'b1100011:                         id_imm = id_imm_b;
             7'b1101111:                         id_imm = id_imm_j;
             7'b0110111, 7'b0010111:             id_imm = id_imm_u;
+            7'b0101111:                         id_imm = 32'b0; // RV32A has no offset
             default:                            id_imm = 32'b0;
         endcase
     end
 
     assign id_is_load = (id_opcode == 7'b0000011);
-    assign id_is_serial = (id_opcode == 7'b1110011) || ((id_opcode == 7'b0001111) && (id_funct3 == 3'b001));
+    assign id_is_serial = (id_opcode == 7'b1110011) || (id_opcode == 7'b0101111) ||
+                          ((id_opcode == 7'b0001111) && (id_funct3 == 3'b001));
     assign id_uses_rs1 = (id_opcode == 7'b0010011) || (id_opcode == 7'b0110011) ||
                          (id_opcode == 7'b1100111) || (id_opcode == 7'b1100011) ||
                          (id_opcode == 7'b0000011) || (id_opcode == 7'b0100011) ||
+                         (id_opcode == 7'b0101111) ||
                          ((id_opcode == 7'b1110011) && (id_funct3 != 3'b000) && !id_funct3[2]);
-    assign id_uses_rs2 = (id_opcode == 7'b0110011) || (id_opcode == 7'b1100011) || (id_opcode == 7'b0100011);
+    assign id_uses_rs2 = (id_opcode == 7'b0110011) || (id_opcode == 7'b1100011) ||
+                         (id_opcode == 7'b0100011) || (id_opcode == 7'b0101111);
 
     assign id_rs1_raw = (id_rs1_idx == 5'd0) ? 32'b0 :
                         ((wb_valid && wb_rf_we && (wb_rd == id_rs1_idx)) ? wb_wdata : regs[id_rs1_idx]);
@@ -190,14 +210,14 @@ module birthday_core (
     // EX Forwarding, ALU, Branch/Jump, MULDIV, CSR
     // -------------------------------------------------------------------------
     always_comb begin
-        if (mem_valid && !mem_trap && !(mem_is_mem && !mem_is_store) && mem_rf_we && (mem_rd != 5'd0) && (mem_rd == ex_rs1_idx))
+        if (mem_valid && !mem_trap && !(mem_is_mem && (!mem_is_store || mem_is_sc)) && mem_rf_we && (mem_rd != 5'd0) && (mem_rd == ex_rs1_idx))
             fwd_rs1 = mem_alu_res;
         else if (wb_valid && wb_rf_we && (wb_rd != 5'd0) && (wb_rd == ex_rs1_idx))
             fwd_rs1 = wb_wdata;
         else
             fwd_rs1 = ex_rs1_val;
 
-        if (mem_valid && !mem_trap && !(mem_is_mem && !mem_is_store) && mem_rf_we && (mem_rd != 5'd0) && (mem_rd == ex_rs2_idx))
+        if (mem_valid && !mem_trap && !(mem_is_mem && (!mem_is_store || mem_is_sc)) && mem_rf_we && (mem_rd != 5'd0) && (mem_rd == ex_rs2_idx))
             fwd_rs2 = mem_alu_res;
         else if (wb_valid && wb_rf_we && (wb_rd != 5'd0) && (wb_rd == ex_rs2_idx))
             fwd_rs2 = wb_wdata;
@@ -332,7 +352,7 @@ module birthday_core (
         ex_csr_rdata = 32'b0;
         case (ex_csr_addr)
             12'h300: ex_csr_rdata = mstatus;
-            12'h301: ex_csr_rdata = 32'h4000_1100;
+            12'h301: ex_csr_rdata = 32'h4000_1101; // RV32IMA
             12'h304: ex_csr_rdata = mie;
             12'h305: ex_csr_rdata = mtvec;
             12'h340: ex_csr_rdata = mscratch;
@@ -344,7 +364,8 @@ module birthday_core (
             12'hB80, 12'hC80: ex_csr_rdata = mcycle_hi;
             12'hB02, 12'hC02: ex_csr_rdata = minstret_lo;
             12'hB82, 12'hC82: ex_csr_rdata = minstret_hi;
-            12'hF11, 12'hF12, 12'hF13, 12'hF14: ex_csr_rdata = 32'h0000_0000;
+            12'hF11, 12'hF12, 12'hF13: ex_csr_rdata = 32'h0000_0000;
+            12'hF14: ex_csr_rdata = HART_ID;
             default: ex_csr_valid = 1'b0;
         endcase
     end
@@ -374,10 +395,33 @@ module birthday_core (
 
     assign icache_inv = (ctrl_state == CTRL_RUN) && ex_valid && !ex_fetch_err && ex_is_fencei && !stall_ex && !stall_mem && !mem_trap_any;
 
+    assign ex_amo_funct5 = ex_instr[31:27];
+    assign ex_is_amo     = ex_valid && !ex_fetch_err && (ex_opcode == 7'b0101111);
+
+    always_comb begin
+        case (ex_amo_funct5)
+            5'b00001: ex_amo_new = fwd_rs2;                                                  // AMOSWAP
+            5'b00000: ex_amo_new = amo_old_q + fwd_rs2;                                      // AMOADD
+            5'b00100: ex_amo_new = amo_old_q ^ fwd_rs2;                                      // AMOXOR
+            5'b01100: ex_amo_new = amo_old_q & fwd_rs2;                                      // AMOAND
+            5'b01000: ex_amo_new = amo_old_q | fwd_rs2;                                      // AMOOR
+            5'b10000: ex_amo_new = ($signed(amo_old_q) < $signed(fwd_rs2)) ? amo_old_q : fwd_rs2; // AMOMIN
+            5'b10100: ex_amo_new = ($signed(amo_old_q) > $signed(fwd_rs2)) ? amo_old_q : fwd_rs2; // AMOMAX
+            5'b11000: ex_amo_new = (amo_old_q < fwd_rs2) ? amo_old_q : fwd_rs2;              // AMOMINU
+            5'b11100: ex_amo_new = (amo_old_q > fwd_rs2) ? amo_old_q : fwd_rs2;              // AMOMAXU
+            default:  ex_amo_new = fwd_rs2;
+        endcase
+    end
+
     // EX execution outcome, traps, redirects, D-cache request
     always_comb begin
         ex_is_load    = 1'b0;
         ex_is_store   = 1'b0;
+        ex_is_lr      = 1'b0;
+        ex_is_sc      = 1'b0;
+        ex_is_amo_rmw = 1'b0;
+        ex_mem_bypass = 1'b0;
+        ex_mem_lock   = 1'b0;
         ex_mem_wstrb  = 4'b0;
         ex_mem_wdata  = fwd_rs2 << ({ex_eff_off, 3'b000});
         ex_rf_we      = 1'b0;
@@ -526,6 +570,76 @@ module birthday_core (
                             end
                         endcase
                     end
+                    7'b0101111: begin
+                        if (ex_funct3 != 3'b010) begin
+                            ex_trap   = 1'b1;
+                            ex_mcause = 32'd2;
+                            ex_mtval  = ex_instr;
+                        end else begin
+                            case (ex_amo_funct5)
+                                5'b00010: begin // LR.W
+                                    if (ex_rs2_idx != 5'd0) begin
+                                        ex_trap   = 1'b1;
+                                        ex_mcause = 32'd2;
+                                        ex_mtval  = ex_instr;
+                                    end else if (!ex_eff_word_ok) begin
+                                        ex_trap   = 1'b1;
+                                        ex_mcause = 32'd4;
+                                        ex_mtval  = ex_eff_addr;
+                                    end else begin
+                                        ex_is_load    = 1'b1;
+                                        ex_is_lr      = 1'b1;
+                                        ex_mem_bypass = 1'b1;
+                                        ex_rf_we      = 1'b1;
+                                    end
+                                end
+                                5'b00011: begin // SC.W
+                                    if (!ex_eff_word_ok) begin
+                                        ex_trap   = 1'b1;
+                                        ex_mcause = 32'd6;
+                                        ex_mtval  = ex_eff_addr;
+                                    end else begin
+                                        ex_is_store   = 1'b1;
+                                        ex_is_sc      = 1'b1;
+                                        ex_mem_bypass = 1'b1;
+                                        ex_mem_wstrb  = 4'b1111;
+                                        ex_mem_wdata  = fwd_rs2;
+                                        ex_rf_we      = 1'b1;
+                                    end
+                                end
+                                5'b00001, 5'b00000, 5'b00100, 5'b01100, 5'b01000,
+                                5'b10000, 5'b10100, 5'b11000, 5'b11100: begin // AMO*.W
+                                    if (!ex_eff_word_ok) begin
+                                        ex_trap   = 1'b1;
+                                        ex_mcause = 32'd6;
+                                        ex_mtval  = ex_eff_addr;
+                                    end else if (amo_state == AMO_ERR) begin
+                                        ex_trap   = 1'b1;
+                                        ex_mcause = 32'd5;
+                                        ex_mtval  = ex_eff_addr;
+                                    end else begin
+                                        ex_is_amo_rmw = 1'b1;
+                                        ex_mem_bypass = 1'b1;
+                                        ex_mem_lock   = 1'b1;
+                                        ex_rf_we      = 1'b1;
+                                        ex_res        = amo_old_q;
+                                        if (amo_state == AMO_WR_SEND) begin
+                                            ex_is_store  = 1'b1;
+                                            ex_mem_wstrb = 4'b1111;
+                                            ex_mem_wdata = ex_amo_new;
+                                        end else begin
+                                            ex_is_load   = 1'b1;
+                                        end
+                                    end
+                                end
+                                default: begin
+                                    ex_trap   = 1'b1;
+                                    ex_mcause = 32'd2;
+                                    ex_mtval  = ex_instr;
+                                end
+                            endcase
+                        end
+                    end
                     7'b0001111: begin
                         if (ex_is_fence) begin
                             // FENCE is a pipeline NOP
@@ -607,38 +721,52 @@ module birthday_core (
     assign mem_trap_any    = mem_valid && (mem_trap || (mem_is_mem && d_resp_valid && d_resp_err));
     assign mem_final_mcause = mem_trap ? mem_mcause : (mem_is_store ? 32'd7 : 32'd5);
     assign mem_final_mtval  = mem_trap ? mem_mtval  : mem_addr;
-    assign mem_wb_data      = (mem_is_mem && !mem_is_store) ? mem_load_val : mem_alu_res;
+    assign mem_wb_data      = mem_is_sc ? d_resp_rdata :
+                              ((mem_is_mem && !mem_is_store) ? mem_load_val : mem_alu_res);
     assign mem_commit_ok    = mem_valid && !mem_trap_any && (!mem_is_mem || (d_resp_valid && !d_resp_err && (mem_is_store || !mem_load_funct3_bad)));
 
     // -------------------------------------------------------------------------
     // Pipeline Stalls, Flushes, Memory Interfaces
     // -------------------------------------------------------------------------
+    assign ex_amo_busy        = ex_is_amo_rmw && ((amo_state == AMO_IDLE) || (amo_state == AMO_RD_WAIT));
+    assign d_issue_en         = (ctrl_state == CTRL_RUN) && !halted_q && ex_valid && ex_is_mem && !ex_trap &&
+                                !stall_mem && !trap_commit && (amo_state != AMO_RD_WAIT) && (amo_state != AMO_ERR);
+    assign d_issue_stall      = d_issue_en && !d_req_ready;
     assign stall_mem          = mem_valid && mem_is_mem && !d_resp_valid;
-    assign stall_ex           = ex_md_busy;
-    assign load_use_stall     = id_valid && ex_valid && ex_is_load && (ex_rd != 5'd0) &&
+    assign stall_ex           = ex_md_busy || ex_amo_busy || d_issue_stall;
+    assign load_use_stall     = id_valid && ex_valid && (ex_is_load || ex_is_sc) && (ex_rd != 5'd0) &&
                                 ((id_uses_rs1 && (id_rs1_idx == ex_rd)) ||
                                  (id_uses_rs2 && (id_rs2_idx == ex_rd)));
     assign serial_drain_stall = id_valid && id_is_serial && (ex_valid || mem_valid || wb_valid);
 
     assign stall_id = halted_q || (ctrl_state != CTRL_RUN) || stall_mem || stall_ex || load_use_stall || serial_drain_stall;
-    assign stall_if = stall_id || if_skid_valid || if_req_poison_q || irq_take;
+
+    // Decoupled IF stall: no combinational dependence on stall_mem / d_resp_valid / mem_trap_any
+    assign if_skid_valid = (if_skid_cnt != 2'd0);
+    assign if_resp_good  = if_outstanding && i_resp_valid && !if_req_poison_q;
+    assign stall_if      = if_req_poison_q || irq_take ||
+                           (if_skid_cnt == 2'd2) ||
+                           ((if_skid_cnt == 2'd1) && if_outstanding);
 
     assign trap_commit     = (ctrl_state == CTRL_RUN) && mem_trap_any;
     assign ex_redirect_now = (ctrl_state == CTRL_RUN) && !trap_commit && !stall_mem && !stall_ex && ex_valid && ex_redirect;
     assign flush_if_pipe   = trap_commit || ex_redirect_now ||
-                             ((ctrl_state == CTRL_RUN) && irq_take && !ex_md_busy && !mem_trap_any);
+                             ((ctrl_state == CTRL_RUN) && irq_take && !ex_md_busy && !ex_amo_busy && !d_issue_stall && !mem_trap_any);
     assign any_redirect    = trap_commit || ex_redirect_now;
 
-    assign i_req_valid = (ctrl_state == CTRL_RUN) && !halted_q && !stall_if && !flush_if_pipe;
+    assign i_req_valid = (ctrl_state == CTRL_RUN) && !halted_q && !stall_if;
     assign i_req_addr  = if_pc;
     assign if_issue    = i_req_valid && i_req_ready;
 
-    assign d_issue_en  = (ctrl_state == CTRL_RUN) && !halted_q && ex_valid && ex_is_mem && !ex_trap && !stall_mem && !trap_commit;
-    assign d_req_valid = d_issue_en;
-    assign d_req_write = ex_is_store;
-    assign d_req_addr  = ex_eff_addr;
-    assign d_req_wdata = ex_mem_wdata;
-    assign d_req_wstrb = ex_mem_wstrb;
+    assign d_req_valid  = d_issue_en;
+    assign d_req_write  = ex_is_store;
+    assign d_req_addr   = ex_eff_addr;
+    assign d_req_wdata  = ex_mem_wdata;
+    assign d_req_wstrb  = ex_mem_wstrb;
+    assign d_req_bypass = ex_mem_bypass;
+    assign d_req_is_lr  = ex_is_lr;
+    assign d_req_is_sc  = ex_is_sc;
+    assign d_req_lock   = ex_mem_lock || (mem_valid && mem_is_lock);
 
     // -------------------------------------------------------------------------
     // Compatibility Observability Signals (for tb_traps, tb_irq, tb_m, tb_dhrystone, rv32i_cov)
@@ -683,6 +811,8 @@ module birthday_core (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             ctrl_state      <= CTRL_RUN;
+            amo_state       <= AMO_IDLE;
+            amo_old_q       <= 32'h0000_0000;
             halted_q        <= 1'b0;
             trap            <= 1'b0;
             mstatus         <= 32'h0000_0000;
@@ -699,10 +829,13 @@ module birthday_core (
             if_req_pc_q     <= 32'h0000_0000;
             if_outstanding  <= 1'b0;
             if_req_poison_q <= 1'b0;
-            if_skid_valid   <= 1'b0;
-            if_skid_pc      <= 32'h0000_0000;
-            if_skid_data    <= 32'h0000_0013;
-            if_skid_err     <= 1'b0;
+            if_skid_cnt     <= 2'd0;
+            if_skid0_pc     <= 32'h0000_0000;
+            if_skid0_data   <= 32'h0000_0013;
+            if_skid0_err    <= 1'b0;
+            if_skid1_pc     <= 32'h0000_0000;
+            if_skid1_data   <= 32'h0000_0013;
+            if_skid1_err    <= 1'b0;
             id_valid        <= 1'b0;
             id_fetch_err    <= 1'b0;
             id_pc           <= 32'h0000_0000;
@@ -727,6 +860,8 @@ module birthday_core (
             mem_valid       <= 1'b0;
             mem_is_mem      <= 1'b0;
             mem_is_store    <= 1'b0;
+            mem_is_sc       <= 1'b0;
+            mem_is_lock     <= 1'b0;
             mem_rf_we       <= 1'b0;
             mem_trap        <= 1'b0;
             mem_wr_minstret_lo <= 1'b0;
@@ -768,6 +903,35 @@ module birthday_core (
             if (!stall_ex && !stall_mem) begin
                 md_busy_q <= 1'b0;
                 md_done_q <= 1'b0;
+            end
+
+            // Track AMO*.W read-modify-write state in EX
+            if (ctrl_state == CTRL_RUN) begin
+                case (amo_state)
+                    AMO_IDLE: begin
+                        if (ex_valid && ex_is_amo_rmw && !ex_trap && d_issue_en && d_req_ready)
+                            amo_state <= AMO_RD_WAIT;
+                    end
+                    AMO_RD_WAIT: begin
+                        if (d_resp_valid) begin
+                            if (d_resp_err) begin
+                                amo_state <= AMO_ERR;
+                            end else begin
+                                amo_old_q <= d_resp_rdata;
+                                amo_state <= AMO_WR_SEND;
+                            end
+                        end
+                    end
+                    AMO_WR_SEND: begin
+                        if (!stall_mem && !d_issue_stall)
+                            amo_state <= AMO_IDLE;
+                    end
+                    AMO_ERR: begin
+                        if (!stall_mem)
+                            amo_state <= AMO_IDLE;
+                    end
+                    default: amo_state <= AMO_IDLE;
+                endcase
             end
 
             // Track outstanding I-cache requests and poison flag across flushes
@@ -850,6 +1014,8 @@ module birthday_core (
                                 mem_valid    <= 1'b1;
                                 mem_is_mem   <= ex_is_mem && !ex_trap;
                                 mem_is_store <= ex_is_store;
+                                mem_is_sc    <= ex_is_sc;
+                                mem_is_lock  <= ex_mem_lock;
                                 mem_rf_we    <= ex_rf_we && !ex_trap;
                                 mem_trap     <= ex_trap;
                                 mem_wr_minstret_lo <= ex_wr_minstret_lo;
@@ -905,9 +1071,9 @@ module birthday_core (
                             if_pc      <= {mtvec[31:2], 2'b00};
                             mem_valid  <= 1'b0;
                             ex_valid   <= 1'b0;
-                            id_valid   <= 1'b0;
-                            if_skid_valid <= 1'b0;
-                            if (if_outstanding && !i_resp_valid)
+                            id_valid      <= 1'b0;
+                            if_skid_cnt   <= 2'd0;
+                            if (if_issue || (if_outstanding && !i_resp_valid))
                                 if_req_poison_q <= 1'b1;
                             ctrl_state <= CTRL_TRAP_ENTRY;
                         end else if (!stall_mem) begin
@@ -935,7 +1101,8 @@ module birthday_core (
 
                     if (!trap_commit) begin
                         // Special fast-path for mid-MULDIV interrupt (so tb_m sees S_MULDIV_WAIT -> S_FETCH_REQ)
-                        if (ex_valid && ex_is_m_op && (md_done || md_done_q) && !stall_mem && irq_take) begin
+                        // Guarded with !mem_valid so MEM and EX never double-commit on the same cycle.
+                        if (ex_valid && ex_is_m_op && (md_done || md_done_q) && !mem_valid && !stall_mem && irq_take) begin
                             if (ex_rd != 5'd0)
                                 regs[ex_rd] <= md_done ? md_y : md_y_q;
                             wb_valid     <= 1'b1;
@@ -946,15 +1113,15 @@ module birthday_core (
                             next_pc_q    <= ex_pc_plus4;
                             ex_valid     <= 1'b0;
                             id_valid     <= 1'b0;
-                            if_skid_valid <= 1'b0;
-                            if (if_outstanding && !i_resp_valid)
+                            if_skid_cnt  <= 2'd0;
+                            if (if_issue || (if_outstanding && !i_resp_valid))
                                 if_req_poison_q <= 1'b1;
                             ctrl_state   <= CTRL_IRQ_WAIT;
-                        end else if (irq_take && !ex_md_busy) begin
+                        end else if (irq_take && !ex_md_busy && !ex_amo_busy && !d_issue_stall) begin
                             // Begin clean interrupt drain: flush IF & ID, let EX/MEM finish
-                            id_valid      <= 1'b0;
-                            if_skid_valid <= 1'b0;
-                            if (if_outstanding && !i_resp_valid)
+                            id_valid    <= 1'b0;
+                            if_skid_cnt <= 2'd0;
+                            if (if_issue || (if_outstanding && !i_resp_valid))
                                 if_req_poison_q <= 1'b1;
                             if (!ex_valid && (!mem_valid || !stall_mem)) begin
                                 ctrl_state <= CTRL_IRQ_WAIT;
@@ -980,6 +1147,8 @@ module birthday_core (
                                     mem_valid    <= 1'b1;
                                     mem_is_mem   <= ex_is_mem && !ex_trap;
                                     mem_is_store <= ex_is_store;
+                                    mem_is_sc    <= ex_is_sc;
+                                    mem_is_lock  <= ex_mem_lock;
                                     mem_rf_we    <= ex_rf_we && !ex_trap;
                                     mem_trap     <= ex_trap;
                                     mem_wr_minstret_lo <= ex_wr_minstret_lo;
@@ -1023,6 +1192,8 @@ module birthday_core (
                                     mem_valid    <= 1'b1;
                                     mem_is_mem   <= ex_is_mem && !ex_trap;
                                     mem_is_store <= ex_is_store;
+                                    mem_is_sc    <= ex_is_sc;
+                                    mem_is_lock  <= ex_mem_lock;
                                     mem_rf_we    <= ex_rf_we && !ex_trap;
                                     mem_trap     <= ex_trap;
                                     mem_wr_minstret_lo <= ex_wr_minstret_lo;
@@ -1041,11 +1212,11 @@ module birthday_core (
                                 end
 
                                 if (ex_redirect_now) begin
-                                    if_pc         <= ex_next_pc;
-                                    ex_valid      <= 1'b0;
-                                    id_valid      <= 1'b0;
-                                    if_skid_valid <= 1'b0;
-                                    if (if_outstanding && !i_resp_valid)
+                                    if_pc       <= ex_next_pc;
+                                    ex_valid    <= 1'b0;
+                                    id_valid    <= 1'b0;
+                                    if_skid_cnt <= 2'd0;
+                                    if (if_issue || (if_outstanding && !i_resp_valid))
                                         if_req_poison_q <= 1'b1;
                                 end else if (load_use_stall || serial_drain_stall) begin
                                     ex_valid <= 1'b0;
@@ -1071,23 +1242,53 @@ module birthday_core (
                                 ex_rs2_val <= fwd_rs2;
                             end
 
-                            // ID / IF advance (when not flushed by ex_redirect_now)
+                            // ID / IF advance (2-entry skid FIFO, when not flushed by ex_redirect_now)
                             if (!ex_redirect_now) begin
                                 if (stall_id) begin
-                                    if (if_outstanding && i_resp_valid && !if_req_poison_q && !if_skid_valid) begin
-                                        if_skid_valid <= 1'b1;
-                                        if_skid_pc    <= if_req_pc_q;
-                                        if_skid_data  <= i_resp_rdata;
-                                        if_skid_err   <= i_resp_err;
+                                    if (if_resp_good) begin
+                                        if (if_skid_cnt == 2'd0) begin
+                                            if_skid0_pc   <= if_req_pc_q;
+                                            if_skid0_data <= i_resp_rdata;
+                                            if_skid0_err  <= i_resp_err;
+                                            if_skid_cnt   <= 2'd1;
+                                        end else if (if_skid_cnt == 2'd1) begin
+                                            if_skid1_pc   <= if_req_pc_q;
+                                            if_skid1_data <= i_resp_rdata;
+                                            if_skid1_err  <= i_resp_err;
+                                            if_skid_cnt   <= 2'd2;
+                                        end
                                     end
                                 end else begin
-                                    if (if_skid_valid) begin
+                                    if (if_skid_cnt == 2'd2) begin
                                         id_valid      <= 1'b1;
-                                        id_pc         <= if_skid_pc;
-                                        id_instr      <= if_skid_data;
-                                        id_fetch_err  <= if_skid_err;
-                                        if_skid_valid <= 1'b0;
-                                    end else if (if_outstanding && i_resp_valid && !if_req_poison_q) begin
+                                        id_pc         <= if_skid0_pc;
+                                        id_instr      <= if_skid0_data;
+                                        id_fetch_err  <= if_skid0_err;
+                                        if_skid0_pc   <= if_skid1_pc;
+                                        if_skid0_data <= if_skid1_data;
+                                        if_skid0_err  <= if_skid1_err;
+                                        if (if_resp_good) begin
+                                            if_skid1_pc   <= if_req_pc_q;
+                                            if_skid1_data <= i_resp_rdata;
+                                            if_skid1_err  <= i_resp_err;
+                                            if_skid_cnt   <= 2'd2;
+                                        end else begin
+                                            if_skid_cnt   <= 2'd1;
+                                        end
+                                    end else if (if_skid_cnt == 2'd1) begin
+                                        id_valid     <= 1'b1;
+                                        id_pc        <= if_skid0_pc;
+                                        id_instr     <= if_skid0_data;
+                                        id_fetch_err <= if_skid0_err;
+                                        if (if_resp_good) begin
+                                            if_skid0_pc   <= if_req_pc_q;
+                                            if_skid0_data <= i_resp_rdata;
+                                            if_skid0_err  <= i_resp_err;
+                                            if_skid_cnt   <= 2'd1;
+                                        end else begin
+                                            if_skid_cnt   <= 2'd0;
+                                        end
+                                    end else if (if_resp_good) begin
                                         id_valid     <= 1'b1;
                                         id_pc        <= if_req_pc_q;
                                         id_instr     <= i_resp_rdata;

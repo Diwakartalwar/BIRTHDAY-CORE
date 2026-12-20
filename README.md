@@ -1,65 +1,70 @@
 # BIRTHDAY-CORE
 
-A synthesizable, ASIC-oriented RV32I processor baseline with separate instruction
-and data caches. This is a functional RTL foundation, not a tape-out-qualified
-CPU. The 700 MHz figure is a design target to be proven against a selected
-standard-cell library and process corner; it is not a guaranteed frequency.
+A synthesizable, ASIC-oriented RV32IM (+ Zicsr / Zifencei) 5-stage pipelined
+processor with separate 4 KiB direct-mapped L1 caches, machine-mode CSRs and
+interrupts, a round-robin multi-core crossbar, and a glitch-free boost clock
+controller.
 
-## Current architecture
+Target clock: **500 MHz base (`2.000 ns`)** / **875 MHz boost (`1.143 ns`, 1.75×)**.
+These are design targets to be proven via synthesis and STA against a selected
+process library; they are not guaranteed frequencies.
 
-- RV32I integer ISA subset: integer register-register and immediate ALU ops,
-  branches, JAL/JALR, LUI/AUIPC, byte/halfword/word loads and stores.
-- 32 x 32-bit architectural registers; x0 is hardwired to zero.
-- In-order, single-issue, multi-cycle FSM core (not a 5-stage pipeline).
-- Separate direct-mapped 1 KiB instruction and data caches (256 x 32-bit words,
-  4-byte line, write-through data cache, no write allocate on store miss).
-- Simple word-oriented external memory handshake. Byte enables support stores.
-- Misaligned data accesses and unsupported instructions raise `trap`.
-- FENCE is treated as a no-op. ECALL/EBREAK raise `trap`.
-- No MMU, virtual memory, privilege modes, interrupts, atomics, compressed ISA,
-  floating point, debug module, or coherent DMA.
+## Current architecture (`speed1` branch)
+
+- **ISA**: RV32I + RV32M (`MUL*`/`DIV*`/`REM*`) + Zicsr + Zifencei.
+  `FENCE` is a NOP; `FENCE.I` flushes the pipeline and invalidates the I-cache.
+- **Pipeline**: In-order, single-issue 5-stage pipeline (`IF`, `ID`, `EX`,
+  `MEM`, `WB`) with forwarding, load-use stall, I-cache skid buffer/poisoning,
+  and full `d_req_ready` backpressure support.
+- **CSRs & traps**: Machine-mode CSRs (`mstatus`, `misa`, `mie`, `mtvec`,
+  `mscratch`, `mepc`, `mcause`, `mtval`, `mip`, `mcycle`/`h`, `minstret`/`h`,
+  and parameterized `mhartid`), plus CLINT-style timer (`0x0200_4000` / `0x0200_BFF8`).
+- **Caches**: Separate direct-mapped 4 KiB (1024 × 32-bit) BRAM-inferred L1 I/D
+  caches with 1-cycle back-to-back read hits; D-cache is write-through / no write
+  allocate.
+- **Multi-core & boost**: Parameterized N-to-1 round-robin arbiter
+  (`birthday_xbar`), 4-core SMP cluster wrapper (`birthday_multicore`), and a
+  glitch-free 2:1 base/boost clock mux (`birthday_clk_ctrl`).
+- **Not yet included**: MMU/virtual memory, U/S privilege modes, RV32A atomics,
+  compressed ISA, floating point, debug triggers (Sdtrig), PMP, or D-cache
+  coherency/snooping.
 
 ## Repository
 
-- `rtl/birthday_core.sv`: RV32I core FSM.
-- `rtl/direct_mapped_cache.sv`: parameterized direct-mapped cache.
-- `rtl/birthday_soc.sv`: core + independent I/D caches + external memory ports.
-- `tb/tb_smoke.sv`: small smoke testbench and memory model.
-- `constraints/clock.sdc`: illustrative 700 MHz clock constraint.
-- `docs/ENGINEERING_SPEC.md`: design specification and implementation plan.
+- `rtl/birthday_core.sv` — 5-stage RV32IM pipeline (`HART_ID` parameter).
+- `rtl/birthday_muldiv.sv` — Iterative 32-cycle RV32M unit.
+- `rtl/direct_mapped_cache.sv` — Parameterized BRAM-inferred direct-mapped cache.
+- `rtl/birthday_soc.sv` — Core + I/D caches + CLINT-style timer.
+- `rtl/birthday_xbar.sv` — Parameterized N-to-1 round-robin crossbar/arbiter.
+- `rtl/birthday_multicore.sv` — Parameterized multi-core cluster wrapper.
+- `rtl/birthday_clk_ctrl.sv` — Glitch-free base/boost clock mux (500 / 875 MHz target).
+- `tb/` — Directed testbenches, `tb_xbar.sv`, `tb_multicore.sv`, `tb_clk_ctrl.sv`, `tb_riscv_tests.sv`, `tb_dhrystone.sv`, and `rv32i_cov.sv`.
+- `tools/` — `asm.py`, linker scripts, and `run_riscv_tests.py`.
+- `docs/ENGINEERING_SPEC.md` — Engineering specification (Rev 0.2).
+- `docs/ASIC_READINESS_CHECKLIST.md` — Tape-out readiness checklist.
 
 ## Build / simulate
 
-With Icarus Verilog installed:
+- **Directed regression**: `run_tests.bat` (runs `asm.py` self-test + 8 core testbenches).
+- **Multi-core & crossbar & clock controller** (with Icarus Verilog):
+  ```sh
+  iverilog -g2012 -Wall -s tb_multicore -o simv_mc.out \
+    rtl/direct_mapped_cache.sv rtl/birthday_muldiv.sv rtl/birthday_core.sv \
+    rtl/birthday_soc.sv rtl/birthday_xbar.sv rtl/birthday_multicore.sv tb/tb_multicore.sv
+  vvp simv_mc.out
 
-```sh
-iverilog -g2012 -s tb_smoke -o simv \
-  rtl/direct_mapped_cache.sv rtl/birthday_core.sv rtl/birthday_soc.sv tb/tb_smoke.sv
-vvp simv
-```
+  iverilog -g2012 -Wall -s tb_clk_ctrl -o simv_clk.out \
+    rtl/birthday_clk_ctrl.sv tb/tb_clk_ctrl.sv
+  vvp simv_clk.out
+  ```
+- **Official `riscv-tests`**: `python tools/run_riscv_tests.py` (64/67 pass; the 3
+  failures are optional `breakpoint`/Sdtrig, `pmpaddr`/PMP, and `ma_data`
+  hardware-misaligned tests).
 
-The testbench is a smoke test, not a complete ISA compliance suite.
+## ASIC note
 
-## Memory interface contract
-
-Each cache exposes:
-- CPU side: `req_valid`, `req_ready`, `req_write`, `req_addr`, `req_wdata`,
-  `req_wstrb`, `resp_valid`, `resp_rdata`.
-- Backing-memory side: `mem_req_valid`, `mem_req_ready`, `mem_req_write`,
-  `mem_req_addr`, `mem_req_wdata`, `mem_req_wstrb`, `mem_resp_valid`,
-  `mem_resp_rdata`.
-
-A request is accepted on `req_valid && req_ready`. The cache later pulses
-`resp_valid`. The backing memory accepts on `mem_req_valid && mem_req_ready`
-and returns a response on `mem_resp_valid`. The SoC keeps instruction and data
-memory ports separate; an integration may arbitrate them onto a shared SRAM/AXI
-fabric, but that arbitration is outside this baseline.
-
-## Important ASIC note
-
-A 700 MHz target means a 1.4286 ns clock period before clock uncertainty,
-setup time, clock-to-Q, routing, and on-chip variation. This RTL has not been
-synthesized, formally verified, placed, routed, or characterized. The cache
-arrays are behavioral flop arrays; replace them with foundry SRAM macros or
-qualified memory compiler instances for a real ASIC. Expect architecture,
-floorplanning, buffering, and timing changes after STA.
+This RTL has not been synthesized with a foundry library, formally verified,
+placed, routed, or closed with multi-corner STA. For tape-out, replace the
+cache arrays with foundry SRAM macros, replace the behavioral clock mux with
+foundry ICG/mux cells, supply the 875 MHz boost clock from an external PLL/MMCM,
+and recreate SDC constraints for your target process.

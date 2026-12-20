@@ -24,7 +24,7 @@ memory-mapped timer, and 4 KiB direct-mapped BRAM-inferred L1 caches.
 | External memory | Separate I and D request/response ports |
 | Built-in device | CLINT-style timer at `0x0200_xxxx` (`mtimecmp`, `mtime`) |
 | Reset | Active-low asynchronous reset |
-| Clock constraint | 100 MHz (`10.000 ns` period, `0.200 ns` uncertainty) in `constraints/clock.sdc` |
+| Clock target | 500 MHz base (`2.000 ns`) / 875 MHz boost (`1.143 ns`, 1.75× via `birthday_clk_ctrl`), unproven by STA |
 | RTL | SystemVerilog |
 | Endianness | Little-endian |
 | Alignment | Misaligned instruction targets and halfword/word data accesses trap |
@@ -98,7 +98,8 @@ for testbenches and `tb/rv32i_cov.sv`.
 | `0xB80`/`0xC80` | `mcycleh` / `cycleh` | High 32 bits (`0xB80` writable) |
 | `0xB02`/`0xC02` | `minstret` / `instret` | Low 32 bits (`0xB02` writable) |
 | `0xB82`/`0xC82` | `minstreth` / `instreth` | High 32 bits (`0xB82` writable) |
-| `0xF11`–`0xF14` | ID CSRs | Read-only `0x0000_0000` |
+| `0xF11`–`0xF13` | ID CSRs | Read-only `0x0000_0000` |
+| `0xF14` | `mhartid` | Read-only `HART_ID` parameter (default `0`; `0..NUM_CORES-1` in `birthday_multicore`) |
 
 ### 4.3 Interrupts and memory-mapped timer
 
@@ -147,9 +148,6 @@ tools can infer block RAM; `valid_array` is a packed 1024-bit async-reset vector
 
 ## 7. Known RTL issues and limitations
 
-- **`d_req_ready` is ignored**: `birthday_core` declares `d_req_ready` as an
-  input but never checks it in `d_issue_en` or `stall_mem`. Any backpressuring
-  data memory/arbiter can drop requests and deadlock.
 - **Mid-MULDIV IRQ fast-path double-commit**: If a valid `MEM` instruction
   commits on the same cycle an M-op finishes in `EX` with `irq_take` asserted,
   two non-blocking increments to `minstret_cnt` only add 1 instead of 2, and
@@ -164,8 +162,24 @@ tools can infer block RAM; `valid_array` is a packed 1024-bit async-reset vector
   compressed ISA, floating point, debug module, L2/L3 caches, or multi-core
   coherency.
 - **ASIC signoff**: Behavioral/BRAM-inferred arrays must be replaced with
-  characterized foundry SRAM macros for tape-out. Multi-corner STA, CDC/RDC,
-  DFT, DRC, and LVS have not been run.
+  characterized foundry SRAM macros for tape-out. Multi-corner STA (to prove
+  the 500 MHz base / 875 MHz boost targets), CDC/RDC, DFT, DRC, and LVS have
+  not been run. `constraints/` has been removed pending selection of the final
+  target library and process corner.
+
+## 8. Multi-core & clock-switching modules
+
+- **`rtl/birthday_xbar.sv`**: Parameterized N-to-1 round-robin arbiter
+  (`NUM_MASTERS`) supporting decoupled `req_valid`/`req_ready` + `resp_valid`,
+  same-cycle and multi-cycle responses, and `resp_err` routing.
+- **`rtl/birthday_multicore.sv`**: Parameterized `NUM_CORES` (default `4`)
+  cluster wiring each core's `imem` and `dmem` ports through `birthday_xbar`
+  to a single unified backing-memory port, with unique `HART_ID` per core.
+  (`d_req_ready` backpressure is implemented and verified.)
+- **`rtl/birthday_clk_ctrl.sv`**: Glitch-free 2:1 clock mux switching between
+  `clk_base` (500 MHz target) and `clk_boost` (875 MHz = 1.75× target) with a
+  `boost_active` status signal. External PLL/MMCM generation and foundry ICG
+  replacement are required for silicon.
 
 ## 8. Roadmap
 

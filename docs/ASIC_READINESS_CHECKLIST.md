@@ -4,7 +4,8 @@ This repository is **not** tape-out ready. Use this checklist to track progress
 from the current `speed1` 5-stage RV32IM RTL baseline to a signoff candidate.
 
 ## Verification & RTL quality
-- [ ] Fix `d_req_ready` backpressure handling in `rtl/birthday_core.sv`.
+- [x] Fix `d_req_ready` backpressure handling in `rtl/birthday_core.sv`.
+- [x] Parameterize `mhartid` (`HART_ID`) and add `birthday_xbar`, `birthday_multicore`, and `birthday_clk_ctrl`.
 - [ ] Fix the mid-MULDIV IRQ fast-path double-commit (`minstret_cnt` and WB signals).
 - [ ] Fix and review all lint warnings across at least two independent toolchains (e.g., Verilator, Yosys, Icarus Verilog).
 - [x] Add directed RV32I/M/CSR/IRQ/bus/trap regression tests (`run_tests.bat`) and `tb/rv32i_cov.sv`.
@@ -23,7 +24,7 @@ from the current `speed1` 5-stage RV32IM RTL baseline to a signoff candidate.
 - [ ] Re-evaluate `valid_array` (1024-bit async-reset FF mux) and the cross-cache combinational path (`dcache.hit` -> `i_req_valid`).
 
 ## Physical design & signoff
-- [ ] Define realistic frequency target for the chosen process node, voltage, temperature, RC corners, and standard-cell library.
+- [ ] Define and recreate SDC constraints for the 500 MHz base / 875 MHz boost target on the chosen process node, voltage, temperature, RC corners, and standard-cell library.
 - [ ] Synthesize and inspect area, timing, power, and inferred memories.
 - [ ] Floorplan, place, CTS, route, extract parasitics, and run multi-corner STA.
 - [ ] Run CDC/RDC, reset-domain review, DFT, scan insertion, and ATPG.
