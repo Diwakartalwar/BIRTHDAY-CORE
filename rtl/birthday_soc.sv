@@ -29,6 +29,11 @@ module birthday_soc #(
     input  logic        snoop_inv_valid,
     input  logic [31:0] snoop_inv_addr,
 
+    output logic        uart_tx_valid,
+    output logic [7:0]  uart_tx_data,
+    output logic        boost_en,
+    input  logic        boost_active,
+
     input  logic        irq_timer,
     input  logic        irq_soft,
     input  logic        irq_ext,
@@ -43,11 +48,13 @@ module birthday_soc #(
     logic [31:0] dc_req_addr, dc_req_wdata, dc_resp_rdata;
     logic [3:0] dc_req_wstrb;
     logic dcache_snoop_valid;
+    logic boost_active_s;
 
     logic dcache_req_valid, dcache_req_ready, dcache_resp_valid, dcache_resp_err;
     logic [31:0] dcache_resp_rdata;
 
     logic is_dev_addr;
+    logic is_gpu_mmio;
     logic dev_resp_valid;
     logic [31:0] dev_resp_rdata;
     logic [63:0] mtime, mtimecmp;
@@ -55,6 +62,9 @@ module birthday_soc #(
     integer k;
 
     logic ic_mem_req_valid, ic_mem_req_ready, ic_mem_resp_valid, ic_mem_resp_err;
+    logic ic_mem_req_write_unused, ic_mem_req_is_lr_unused, ic_mem_req_is_sc_unused, ic_mem_req_lock_unused;
+    logic [31:0] ic_mem_req_wdata_unused;
+    logic [3:0]  ic_mem_req_wstrb_unused;
     logic [31:0] ic_mem_req_addr, ic_mem_resp_rdata;
     logic dc_mem_req_valid, dc_mem_req_ready, dc_mem_req_write, dc_mem_resp_valid, dc_mem_resp_err;
     logic dc_mem_req_is_lr, dc_mem_req_is_sc, dc_mem_req_lock;
@@ -62,8 +72,10 @@ module birthday_soc #(
     logic [3:0] dc_mem_req_wstrb;
 
     assign is_dev_addr        = (dc_req_addr[31:16] == 16'h0200);
+    assign is_gpu_mmio        = (dc_req_addr[31:16] == 16'h0300);
     assign timer_irq          = (mtime >= mtimecmp);
     assign dcache_snoop_valid = (ENABLE_SNOOP != 0) ? snoop_inv_valid : 1'b0;
+    assign boost_active_s     = (ENABLE_SNOOP != 0) ? boost_active : 1'b0;
 
     assign dcache_req_valid = dc_req_valid && !is_dev_addr;
     assign dc_req_ready = is_dev_addr ? 1'b1 : dcache_req_ready;
@@ -77,9 +89,13 @@ module birthday_soc #(
             mtimecmp       <= 64'hFFFF_FFFF_FFFF_FFFF;
             dev_resp_valid <= 1'b0;
             dev_resp_rdata <= 32'd0;
+            uart_tx_valid  <= 1'b0;
+            uart_tx_data   <= 8'd0;
+            boost_en       <= 1'b0;
         end else begin
-            mtime <= mtime + 64'd1;
+            mtime          <= mtime + 64'd1;
             dev_resp_valid <= 1'b0;
+            uart_tx_valid  <= 1'b0;
 
             if (dc_req_valid && is_dev_addr && dc_req_ready) begin
                 dev_resp_valid <= 1'b1;
@@ -105,6 +121,16 @@ module birthday_soc #(
                                 if (dc_req_wstrb[k])
                                     mtime[32 + k*8 +: 8] <= dc_req_wdata[k*8 +: 8];
                         end
+                        32'h0200_C000: begin
+                            if (dc_req_wstrb[0]) begin
+                                uart_tx_valid <= 1'b1;
+                                uart_tx_data  <= dc_req_wdata[7:0];
+                            end
+                        end
+                        32'h0200_C004: begin
+                            if (dc_req_wstrb[0])
+                                boost_en <= dc_req_wdata[0];
+                        end
                         default: ;
                     endcase
                 end else begin
@@ -113,6 +139,8 @@ module birthday_soc #(
                         32'h0200_4004: dev_resp_rdata <= mtimecmp[63:32];
                         32'h0200_BFF8: dev_resp_rdata <= mtime[31:0];
                         32'h0200_BFFC: dev_resp_rdata <= mtime[63:32];
+                        32'h0200_C000: dev_resp_rdata <= 32'd0; // UART TX always ready
+                        32'h0200_C004: dev_resp_rdata <= {30'd0, boost_active_s, boost_en};
                         default:       dev_resp_rdata <= 32'd0;
                     endcase
                 end
@@ -134,7 +162,7 @@ module birthday_soc #(
         .pc_debug(pc_debug), .trap(trap)
     );
 
-    direct_mapped_cache #(.LINES(1024), .READ_ONLY(1)) u_icache (
+    direct_mapped_cache #(.LINES(1024), .READ_ONLY(1), .POSTED_STORE(0), .WB_DEPTH(2), .PREFETCH(1)) u_icache (
         .clk(clk), .rst_n(rst_n),
         .req_valid(ic_req_valid), .req_ready(ic_req_ready), .req_write(1'b0),
         .req_addr(ic_req_addr), .req_wdata(32'b0), .req_wstrb(4'b0),
@@ -142,17 +170,19 @@ module birthday_soc #(
         .invalidate(icache_inv), .snoop_inv_valid(1'b0), .snoop_inv_addr(32'b0),
         .resp_valid(ic_resp_valid), .resp_err(ic_resp_err), .resp_rdata(ic_resp_rdata),
         .mem_req_valid(ic_mem_req_valid), .mem_req_ready(ic_mem_req_ready),
-        .mem_req_write(), .mem_req_addr(ic_mem_req_addr), .mem_req_wdata(),
-        .mem_req_wstrb(), .mem_req_is_lr(), .mem_req_is_sc(), .mem_req_lock(),
+        .mem_req_write(ic_mem_req_write_unused), .mem_req_addr(ic_mem_req_addr),
+        .mem_req_wdata(ic_mem_req_wdata_unused), .mem_req_wstrb(ic_mem_req_wstrb_unused),
+        .mem_req_is_lr(ic_mem_req_is_lr_unused), .mem_req_is_sc(ic_mem_req_is_sc_unused),
+        .mem_req_lock(ic_mem_req_lock_unused),
         .mem_resp_valid(ic_mem_resp_valid), .mem_resp_err(ic_mem_resp_err),
         .mem_resp_rdata(ic_mem_resp_rdata)
     );
 
-    direct_mapped_cache #(.LINES(1024), .READ_ONLY(0)) u_dcache (
+    direct_mapped_cache #(.LINES(1024), .READ_ONLY(0), .POSTED_STORE(1), .WB_DEPTH(8), .PREFETCH(0)) u_dcache (
         .clk(clk), .rst_n(rst_n),
         .req_valid(dcache_req_valid), .req_ready(dcache_req_ready), .req_write(dc_req_write),
         .req_addr(dc_req_addr), .req_wdata(dc_req_wdata), .req_wstrb(dc_req_wstrb),
-        .req_bypass(dc_req_bypass), .req_is_lr(dc_req_is_lr),
+        .req_bypass(dc_req_bypass || is_gpu_mmio), .req_is_lr(dc_req_is_lr),
         .req_is_sc(dc_req_is_sc), .req_lock(dc_req_lock),
         .invalidate(1'b0), .snoop_inv_valid(dcache_snoop_valid), .snoop_inv_addr(snoop_inv_addr),
         .resp_valid(dcache_resp_valid), .resp_err(dcache_resp_err), .resp_rdata(dcache_resp_rdata),

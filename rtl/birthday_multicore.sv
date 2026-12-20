@@ -29,9 +29,13 @@ module birthday_multicore #(
     input  logic [NUM_CORES-1:0]        irq_soft,
     input  logic [NUM_CORES-1:0]        irq_ext,
 
-    // Per-core debug / status
+    // Per-core debug / status + UART + boost control
     output logic [NUM_CORES*32-1:0]     pc_debug,
-    output logic [NUM_CORES-1:0]        trap
+    output logic [NUM_CORES-1:0]        trap,
+    output logic [NUM_CORES-1:0]        uart_tx_valid,
+    output logic [NUM_CORES*8-1:0]      uart_tx_data,
+    output logic                        boost_en,
+    input  logic                        boost_active
 );
     localparam integer NUM_MASTERS = NUM_CORES * 2;
     localparam integer IDX_W       = (NUM_MASTERS > 1) ? $clog2(NUM_MASTERS) : 1;
@@ -52,6 +56,9 @@ module birthday_multicore #(
     logic                        snoop_valid;
     logic [31:0]                 snoop_addr;
     logic [IDX_W-1:0]            snoop_master;
+    logic [NUM_CORES-1:0]        core_boost_en;
+
+    assign boost_en = |core_boost_en;
 
     genvar g;
     generate
@@ -59,7 +66,7 @@ module birthday_multicore #(
             localparam integer IM_IDX = g * 2;
             localparam integer DM_IDX = g * 2 + 1;
             localparam logic [31:0] CORE_HART_ID = g;
-            localparam logic [IDX_W-1:0] DM_MASTER_ID = DM_IDX;
+            localparam logic [IDX_W-1:0] DM_MASTER_ID = DM_IDX[IDX_W-1:0];
 
             // Instruction port is strictly read-only and non-atomic
             assign m_req_write[IM_IDX]            = 1'b0;
@@ -105,7 +112,11 @@ module birthday_multicore #(
                 .irq_ext(irq_ext[g]),
 
                 .pc_debug(pc_debug[g*32 +: 32]),
-                .trap(trap[g])
+                .trap(trap[g]),
+                .uart_tx_valid(uart_tx_valid[g]),
+                .uart_tx_data(uart_tx_data[g*8 +: 8]),
+                .boost_en(core_boost_en[g]),
+                .boost_active(boost_active)
             );
         end
     endgenerate

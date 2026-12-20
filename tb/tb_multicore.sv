@@ -46,7 +46,9 @@ module tb_multicore;
         .mem_resp_valid(mem_resp_valid), .mem_resp_err(mem_resp_err),
         .mem_resp_rdata(mem_resp_rdata),
         .irq_timer(irq_timer), .irq_soft(irq_soft), .irq_ext(irq_ext),
-        .pc_debug(pc_debug), .trap(trap)
+        .pc_debug(pc_debug), .trap(trap),
+        .uart_tx_valid(), .uart_tx_data(),
+        .boost_en(), .boost_active(1'b0)
     );
 
     // Periodic backpressure on the shared memory slave port

@@ -75,6 +75,26 @@ module birthday_core #(
     logic        if_skid_valid, if_resp_good;
     logic        if_issue;
 
+    // 64-entry 2-bit BHT + direct-mapped BTB + 16-entry RAS
+    logic [63:0] bp_valid_q, bp_is_ret_q;
+    logic [23:0] bp_tag_q    [0:63];
+    logic [29:0] bp_target_q [0:63];
+    logic [1:0]  bp_ctr_q    [0:63];
+    logic [29:0] ras_stack_q [0:15];
+    logic [3:0]  ras_sp_q, if_ras_idx, ras_top_idx;
+    logic [4:0]  ras_cnt_q;
+    logic        if_bp_raw_hit, if_ras_valid;
+    logic        ex_rd_link, ex_rs1_link, ex_is_call, ex_is_ret;
+    logic [5:0]  if_bp_idx, ex_bp_idx;
+    logic        if_pred_taken, if_req_pred_taken_q;
+    logic [31:0] if_pred_tgt,   if_req_pred_tgt_q;
+    logic        if_skid0_pt, if_skid1_pt, id_pred_taken, ex_pred_taken;
+    logic [31:0] if_skid0_ptgt, if_skid1_ptgt, id_pred_tgt, ex_pred_tgt;
+    logic        ex_is_ctrl_cf, ex_bp_hit, ex_actual_taken;
+    logic [31:0] ex_actual_target;
+    integer      bp_i;
+    integer      ras_i;
+
     // ID stage
     logic        id_valid, id_fetch_err;
     logic [31:0] id_pc, id_instr;
@@ -413,24 +433,44 @@ module birthday_core #(
         endcase
     end
 
+    assign if_bp_idx     = if_pc[7:2];
+    assign if_bp_raw_hit = bp_valid_q[if_bp_idx] && (bp_tag_q[if_bp_idx] == if_pc[31:8]);
+    assign if_ras_idx    = ras_sp_q - 4'd1;
+    assign ras_top_idx   = ras_sp_q - 4'd1;
+    assign if_ras_valid  = (ras_cnt_q != 5'd0);
+    assign if_pred_taken = if_bp_raw_hit && (bp_is_ret_q[if_bp_idx] ? if_ras_valid : bp_ctr_q[if_bp_idx][1]);
+    assign if_pred_tgt   = (if_bp_raw_hit && bp_is_ret_q[if_bp_idx] && if_ras_valid)
+                           ? {ras_stack_q[if_ras_idx], 2'b00}
+                           : {bp_target_q[if_bp_idx], 2'b00};
+    assign ex_bp_idx     = ex_pc[7:2];
+    assign ex_bp_hit     = bp_valid_q[ex_bp_idx] && (bp_tag_q[ex_bp_idx] == ex_pc[31:8]);
+    assign ex_rd_link    = (ex_rd == 5'd1) || (ex_rd == 5'd5);
+    assign ex_rs1_link   = (ex_rs1_idx == 5'd1) || (ex_rs1_idx == 5'd5);
+    assign ex_is_call    = ((ex_opcode == 7'b1101111) && ex_rd_link) ||
+                           ((ex_opcode == 7'b1100111) && ex_rd_link && (!ex_rs1_link || (ex_rd != ex_rs1_idx)));
+    assign ex_is_ret     = (ex_opcode == 7'b1100111) && ex_rs1_link && (!ex_rd_link || (ex_rd != ex_rs1_idx));
+
     // EX execution outcome, traps, redirects, D-cache request
     always_comb begin
-        ex_is_load    = 1'b0;
-        ex_is_store   = 1'b0;
-        ex_is_lr      = 1'b0;
-        ex_is_sc      = 1'b0;
-        ex_is_amo_rmw = 1'b0;
-        ex_mem_bypass = 1'b0;
-        ex_mem_lock   = 1'b0;
-        ex_mem_wstrb  = 4'b0;
-        ex_mem_wdata  = fwd_rs2 << ({ex_eff_off, 3'b000});
-        ex_rf_we      = 1'b0;
-        ex_res        = ex_alu_y;
-        ex_trap       = 1'b0;
-        ex_mcause     = 32'd0;
-        ex_mtval      = 32'd0;
-        ex_redirect   = 1'b0;
-        ex_next_pc    = ex_pc_plus4;
+        ex_is_load       = 1'b0;
+        ex_is_store      = 1'b0;
+        ex_is_lr         = 1'b0;
+        ex_is_sc         = 1'b0;
+        ex_is_amo_rmw    = 1'b0;
+        ex_mem_bypass    = 1'b0;
+        ex_mem_lock      = 1'b0;
+        ex_mem_wstrb     = 4'b0;
+        ex_mem_wdata     = fwd_rs2 << ({ex_eff_off, 3'b000});
+        ex_rf_we         = 1'b0;
+        ex_res           = ex_alu_y;
+        ex_trap          = 1'b0;
+        ex_mcause        = 32'd0;
+        ex_mtval         = 32'd0;
+        ex_redirect      = 1'b0;
+        ex_next_pc       = ex_pc_plus4;
+        ex_is_ctrl_cf    = 1'b0;
+        ex_actual_taken  = 1'b0;
+        ex_actual_target = ex_pc_plus4;
 
         if (ex_valid) begin
             if (ex_fetch_err) begin
@@ -468,10 +508,13 @@ module birthday_core #(
                             ex_mcause = 32'd0;
                             ex_mtval  = ex_jump_target;
                         end else begin
-                            ex_rf_we    = 1'b1;
-                            ex_res      = ex_pc_plus4;
-                            ex_redirect = 1'b1;
-                            ex_next_pc  = ex_jump_target;
+                            ex_rf_we         = 1'b1;
+                            ex_res           = ex_pc_plus4;
+                            ex_is_ctrl_cf    = 1'b1;
+                            ex_actual_taken  = 1'b1;
+                            ex_actual_target = ex_jump_target;
+                            ex_next_pc       = ex_jump_target;
+                            ex_redirect      = !ex_pred_taken || (ex_pred_tgt != ex_jump_target);
                         end
                     end
                     7'b1100111: begin
@@ -484,10 +527,13 @@ module birthday_core #(
                             ex_mcause = 32'd0;
                             ex_mtval  = ex_jump_target;
                         end else begin
-                            ex_rf_we    = 1'b1;
-                            ex_res      = ex_pc_plus4;
-                            ex_redirect = 1'b1;
-                            ex_next_pc  = ex_jump_target;
+                            ex_rf_we         = 1'b1;
+                            ex_res           = ex_pc_plus4;
+                            ex_is_ctrl_cf    = 1'b1;
+                            ex_actual_taken  = 1'b1;
+                            ex_actual_target = ex_jump_target;
+                            ex_next_pc       = ex_jump_target;
+                            ex_redirect      = !ex_pred_taken || (ex_pred_tgt != ex_jump_target);
                         end
                     end
                     7'b1100011: begin
@@ -499,9 +545,13 @@ module birthday_core #(
                             ex_trap   = 1'b1;
                             ex_mcause = 32'd0;
                             ex_mtval  = ex_branch_target;
-                        end else if (ex_branch_taken) begin
-                            ex_redirect = 1'b1;
-                            ex_next_pc  = ex_branch_target;
+                        end else begin
+                            ex_is_ctrl_cf    = 1'b1;
+                            ex_actual_taken  = ex_branch_taken;
+                            ex_actual_target = ex_branch_taken ? ex_branch_target : ex_pc_plus4;
+                            ex_next_pc       = ex_actual_target;
+                            ex_redirect      = (ex_pred_taken != ex_branch_taken) ||
+                                               (ex_branch_taken && (ex_pred_tgt != ex_branch_target));
                         end
                     end
                     7'b0000011: begin
@@ -690,6 +740,11 @@ module birthday_core #(
                         ex_mtval  = ex_instr;
                     end
                 endcase
+                // Guard against stale/aliased BTB hit on a non-control-flow instruction
+                if (!ex_trap && !ex_is_ctrl_cf && !ex_redirect && ex_pred_taken) begin
+                    ex_redirect = 1'b1;
+                    ex_next_pc  = ex_pc_plus4;
+                end
             end
         end
     end
@@ -836,6 +891,28 @@ module birthday_core #(
             if_skid1_pc     <= 32'h0000_0000;
             if_skid1_data   <= 32'h0000_0013;
             if_skid1_err    <= 1'b0;
+            if_req_pred_taken_q <= 1'b0;
+            if_req_pred_tgt_q   <= 32'h0000_0000;
+            if_skid0_pt     <= 1'b0;
+            if_skid0_ptgt   <= 32'h0000_0000;
+            if_skid1_pt     <= 1'b0;
+            if_skid1_ptgt   <= 32'h0000_0000;
+            id_pred_taken   <= 1'b0;
+            id_pred_tgt     <= 32'h0000_0000;
+            ex_pred_taken   <= 1'b0;
+            ex_pred_tgt     <= 32'h0000_0000;
+            bp_valid_q      <= 64'd0;
+            bp_is_ret_q     <= 64'd0;
+            ras_sp_q        <= 4'd0;
+            ras_cnt_q       <= 5'd0;
+            for (bp_i = 0; bp_i < 64; bp_i = bp_i + 1) begin
+                bp_tag_q[bp_i]    <= 24'd0;
+                bp_target_q[bp_i] <= 30'd0;
+                bp_ctr_q[bp_i]    <= 2'b01;
+            end
+            for (ras_i = 0; ras_i < 16; ras_i = ras_i + 1) begin
+                ras_stack_q[ras_i] <= 30'd0;
+            end
             id_valid        <= 1'b0;
             id_fetch_err    <= 1'b0;
             id_pc           <= 32'h0000_0000;
@@ -941,9 +1018,11 @@ module birthday_core #(
                     if_req_poison_q <= 1'b0;
             end
             if (if_issue) begin
-                if_outstanding <= 1'b1;
-                if_req_pc_q    <= if_pc;
-                if_pc          <= if_pc + 32'd4;
+                if_outstanding      <= 1'b1;
+                if_req_pc_q         <= if_pc;
+                if_req_pred_taken_q <= if_pred_taken;
+                if_req_pred_tgt_q   <= if_pred_tgt;
+                if_pc               <= if_pred_taken ? if_pred_tgt : (if_pc + 32'd4);
             end
 
             // -----------------------------------------------------------------
@@ -1010,6 +1089,31 @@ module birthday_core #(
                                 end else if (!ex_fetch_err && ex_is_mret) begin
                                     mstatus[3] <= mstatus[7];
                                     mstatus[7] <= 1'b1;
+                                end else if (!ex_fetch_err && ex_is_fencei) begin
+                                    bp_valid_q <= 64'd0;
+                                end
+                                // Train BHT + BTB on resolved control-flow instructions
+                                if (!ex_fetch_err && !ex_trap && ex_is_ctrl_cf) begin
+                                    if (ex_opcode == 7'b1101111 || ex_opcode == 7'b1100111) begin
+                                        bp_valid_q[ex_bp_idx]  <= 1'b1;
+                                        bp_tag_q[ex_bp_idx]    <= ex_pc[31:8];
+                                        bp_target_q[ex_bp_idx] <= ex_actual_target[31:2];
+                                        bp_ctr_q[ex_bp_idx]    <= 2'b11;
+                                    end else if (ex_bp_hit) begin
+                                        if (ex_actual_taken) begin
+                                            bp_target_q[ex_bp_idx] <= ex_actual_target[31:2];
+                                            if (bp_ctr_q[ex_bp_idx] != 2'b11)
+                                                bp_ctr_q[ex_bp_idx] <= bp_ctr_q[ex_bp_idx] + 2'd1;
+                                        end else begin
+                                            if (bp_ctr_q[ex_bp_idx] != 2'b00)
+                                                bp_ctr_q[ex_bp_idx] <= bp_ctr_q[ex_bp_idx] - 2'd1;
+                                        end
+                                    end else if (ex_actual_taken) begin
+                                        bp_valid_q[ex_bp_idx]  <= 1'b1;
+                                        bp_tag_q[ex_bp_idx]    <= ex_pc[31:8];
+                                        bp_target_q[ex_bp_idx] <= ex_actual_target[31:2];
+                                        bp_ctr_q[ex_bp_idx]    <= 2'b10;
+                                    end
                                 end
                                 mem_valid    <= 1'b1;
                                 mem_is_mem   <= ex_is_mem && !ex_trap;
@@ -1143,6 +1247,56 @@ module birthday_core #(
                                     end else if (!ex_fetch_err && ex_is_mret) begin
                                         mstatus[3] <= mstatus[7];
                                         mstatus[7] <= 1'b1;
+                                    end else if (!ex_fetch_err && ex_is_fencei) begin
+                                        bp_valid_q  <= 64'd0;
+                                        bp_is_ret_q <= 64'd0;
+                                        ras_sp_q    <= 4'd0;
+                                        ras_cnt_q   <= 5'd0;
+                                    end
+                                    // Train BHT + BTB + 16-entry RAS on resolved control-flow instructions
+                                    if (!ex_fetch_err && !ex_trap && ex_is_ctrl_cf) begin
+                                        if (ex_opcode == 7'b1101111 || ex_opcode == 7'b1100111) begin
+                                            bp_valid_q[ex_bp_idx]  <= 1'b1;
+                                            bp_is_ret_q[ex_bp_idx] <= ex_is_ret && !ex_is_call;
+                                            bp_tag_q[ex_bp_idx]    <= ex_pc[31:8];
+                                            bp_target_q[ex_bp_idx] <= ex_actual_target[31:2];
+                                            bp_ctr_q[ex_bp_idx]    <= 2'b11;
+                                            if (ex_is_call && ex_is_ret) begin
+                                                if (ras_cnt_q != 5'd0)
+                                                    ras_stack_q[ras_top_idx] <= ex_pc_plus4[31:2];
+                                                else begin
+                                                    ras_stack_q[ras_sp_q] <= ex_pc_plus4[31:2];
+                                                    ras_sp_q              <= ras_sp_q + 4'd1;
+                                                    ras_cnt_q             <= 5'd1;
+                                                end
+                                            end else if (ex_is_call) begin
+                                                ras_stack_q[ras_sp_q] <= ex_pc_plus4[31:2];
+                                                ras_sp_q              <= ras_sp_q + 4'd1;
+                                                if (ras_cnt_q != 5'd16)
+                                                    ras_cnt_q <= ras_cnt_q + 5'd1;
+                                            end else if (ex_is_ret) begin
+                                                if (ras_cnt_q != 5'd0) begin
+                                                    ras_sp_q  <= ras_sp_q - 4'd1;
+                                                    ras_cnt_q <= ras_cnt_q - 5'd1;
+                                                end
+                                            end
+                                        end else if (ex_bp_hit) begin
+                                            bp_is_ret_q[ex_bp_idx] <= 1'b0;
+                                            if (ex_actual_taken) begin
+                                                bp_target_q[ex_bp_idx] <= ex_actual_target[31:2];
+                                                if (bp_ctr_q[ex_bp_idx] != 2'b11)
+                                                    bp_ctr_q[ex_bp_idx] <= bp_ctr_q[ex_bp_idx] + 2'd1;
+                                            end else begin
+                                                if (bp_ctr_q[ex_bp_idx] != 2'b00)
+                                                    bp_ctr_q[ex_bp_idx] <= bp_ctr_q[ex_bp_idx] - 2'd1;
+                                            end
+                                        end else if (ex_actual_taken) begin
+                                            bp_valid_q[ex_bp_idx]  <= 1'b1;
+                                            bp_is_ret_q[ex_bp_idx] <= 1'b0;
+                                            bp_tag_q[ex_bp_idx]    <= ex_pc[31:8];
+                                            bp_target_q[ex_bp_idx] <= ex_actual_target[31:2];
+                                            bp_ctr_q[ex_bp_idx]    <= 2'b10;
+                                        end
                                     end
                                     mem_valid    <= 1'b1;
                                     mem_is_mem   <= ex_is_mem && !ex_trap;
@@ -1188,6 +1342,56 @@ module birthday_core #(
                                     end else if (!ex_fetch_err && ex_is_mret) begin
                                         mstatus[3] <= mstatus[7];
                                         mstatus[7] <= 1'b1;
+                                    end else if (!ex_fetch_err && ex_is_fencei) begin
+                                        bp_valid_q  <= 64'd0;
+                                        bp_is_ret_q <= 64'd0;
+                                        ras_sp_q    <= 4'd0;
+                                        ras_cnt_q   <= 5'd0;
+                                    end
+                                    // Train BHT + BTB + 16-entry RAS on resolved control-flow instructions
+                                    if (!ex_fetch_err && !ex_trap && ex_is_ctrl_cf) begin
+                                        if (ex_opcode == 7'b1101111 || ex_opcode == 7'b1100111) begin
+                                            bp_valid_q[ex_bp_idx]  <= 1'b1;
+                                            bp_is_ret_q[ex_bp_idx] <= ex_is_ret && !ex_is_call;
+                                            bp_tag_q[ex_bp_idx]    <= ex_pc[31:8];
+                                            bp_target_q[ex_bp_idx] <= ex_actual_target[31:2];
+                                            bp_ctr_q[ex_bp_idx]    <= 2'b11;
+                                            if (ex_is_call && ex_is_ret) begin
+                                                if (ras_cnt_q != 5'd0)
+                                                    ras_stack_q[ras_top_idx] <= ex_pc_plus4[31:2];
+                                                else begin
+                                                    ras_stack_q[ras_sp_q] <= ex_pc_plus4[31:2];
+                                                    ras_sp_q              <= ras_sp_q + 4'd1;
+                                                    ras_cnt_q             <= 5'd1;
+                                                end
+                                            end else if (ex_is_call) begin
+                                                ras_stack_q[ras_sp_q] <= ex_pc_plus4[31:2];
+                                                ras_sp_q              <= ras_sp_q + 4'd1;
+                                                if (ras_cnt_q != 5'd16)
+                                                    ras_cnt_q <= ras_cnt_q + 5'd1;
+                                            end else if (ex_is_ret) begin
+                                                if (ras_cnt_q != 5'd0) begin
+                                                    ras_sp_q  <= ras_sp_q - 4'd1;
+                                                    ras_cnt_q <= ras_cnt_q - 5'd1;
+                                                end
+                                            end
+                                        end else if (ex_bp_hit) begin
+                                            bp_is_ret_q[ex_bp_idx] <= 1'b0;
+                                            if (ex_actual_taken) begin
+                                                bp_target_q[ex_bp_idx] <= ex_actual_target[31:2];
+                                                if (bp_ctr_q[ex_bp_idx] != 2'b11)
+                                                    bp_ctr_q[ex_bp_idx] <= bp_ctr_q[ex_bp_idx] + 2'd1;
+                                            end else begin
+                                                if (bp_ctr_q[ex_bp_idx] != 2'b00)
+                                                    bp_ctr_q[ex_bp_idx] <= bp_ctr_q[ex_bp_idx] - 2'd1;
+                                            end
+                                        end else if (ex_actual_taken) begin
+                                            bp_valid_q[ex_bp_idx]  <= 1'b1;
+                                            bp_is_ret_q[ex_bp_idx] <= 1'b0;
+                                            bp_tag_q[ex_bp_idx]    <= ex_pc[31:8];
+                                            bp_target_q[ex_bp_idx] <= ex_actual_target[31:2];
+                                            bp_ctr_q[ex_bp_idx]    <= 2'b10;
+                                        end
                                     end
                                     mem_valid    <= 1'b1;
                                     mem_is_mem   <= ex_is_mem && !ex_trap;
@@ -1233,8 +1437,10 @@ module birthday_core #(
                                     ex_rd        <= id_rd;
                                     ex_rs1_idx   <= id_rs1_idx;
                                     ex_rs2_idx   <= id_rs2_idx;
-                                    ex_funct3    <= id_funct3;
-                                    ex_is_serial <= id_is_serial;
+                                    ex_funct3     <= id_funct3;
+                                    ex_is_serial  <= id_is_serial;
+                                    ex_pred_taken <= id_pred_taken;
+                                    ex_pred_tgt   <= id_pred_tgt;
                                 end
                             end else if (ex_valid) begin
                                 // Preserve forwarded operands across multi-cycle EX/MEM stalls after WB clears
@@ -1250,11 +1456,15 @@ module birthday_core #(
                                             if_skid0_pc   <= if_req_pc_q;
                                             if_skid0_data <= i_resp_rdata;
                                             if_skid0_err  <= i_resp_err;
+                                            if_skid0_pt   <= if_req_pred_taken_q;
+                                            if_skid0_ptgt <= if_req_pred_tgt_q;
                                             if_skid_cnt   <= 2'd1;
                                         end else if (if_skid_cnt == 2'd1) begin
                                             if_skid1_pc   <= if_req_pc_q;
                                             if_skid1_data <= i_resp_rdata;
                                             if_skid1_err  <= i_resp_err;
+                                            if_skid1_pt   <= if_req_pred_taken_q;
+                                            if_skid1_ptgt <= if_req_pred_tgt_q;
                                             if_skid_cnt   <= 2'd2;
                                         end
                                     end
@@ -1264,38 +1474,51 @@ module birthday_core #(
                                         id_pc         <= if_skid0_pc;
                                         id_instr      <= if_skid0_data;
                                         id_fetch_err  <= if_skid0_err;
+                                        id_pred_taken <= if_skid0_pt;
+                                        id_pred_tgt   <= if_skid0_ptgt;
                                         if_skid0_pc   <= if_skid1_pc;
                                         if_skid0_data <= if_skid1_data;
                                         if_skid0_err  <= if_skid1_err;
+                                        if_skid0_pt   <= if_skid1_pt;
+                                        if_skid0_ptgt <= if_skid1_ptgt;
                                         if (if_resp_good) begin
                                             if_skid1_pc   <= if_req_pc_q;
                                             if_skid1_data <= i_resp_rdata;
                                             if_skid1_err  <= i_resp_err;
+                                            if_skid1_pt   <= if_req_pred_taken_q;
+                                            if_skid1_ptgt <= if_req_pred_tgt_q;
                                             if_skid_cnt   <= 2'd2;
                                         end else begin
                                             if_skid_cnt   <= 2'd1;
                                         end
                                     end else if (if_skid_cnt == 2'd1) begin
-                                        id_valid     <= 1'b1;
-                                        id_pc        <= if_skid0_pc;
-                                        id_instr     <= if_skid0_data;
-                                        id_fetch_err <= if_skid0_err;
+                                        id_valid      <= 1'b1;
+                                        id_pc         <= if_skid0_pc;
+                                        id_instr      <= if_skid0_data;
+                                        id_fetch_err  <= if_skid0_err;
+                                        id_pred_taken <= if_skid0_pt;
+                                        id_pred_tgt   <= if_skid0_ptgt;
                                         if (if_resp_good) begin
                                             if_skid0_pc   <= if_req_pc_q;
                                             if_skid0_data <= i_resp_rdata;
                                             if_skid0_err  <= i_resp_err;
+                                            if_skid0_pt   <= if_req_pred_taken_q;
+                                            if_skid0_ptgt <= if_req_pred_tgt_q;
                                             if_skid_cnt   <= 2'd1;
                                         end else begin
                                             if_skid_cnt   <= 2'd0;
                                         end
                                     end else if (if_resp_good) begin
-                                        id_valid     <= 1'b1;
-                                        id_pc        <= if_req_pc_q;
-                                        id_instr     <= i_resp_rdata;
-                                        id_fetch_err <= i_resp_err;
+                                        id_valid      <= 1'b1;
+                                        id_pc         <= if_req_pc_q;
+                                        id_instr      <= i_resp_rdata;
+                                        id_fetch_err  <= i_resp_err;
+                                        id_pred_taken <= if_req_pred_taken_q;
+                                        id_pred_tgt   <= if_req_pred_tgt_q;
                                     end else begin
-                                        id_valid     <= 1'b0;
-                                        id_fetch_err <= 1'b0;
+                                        id_valid      <= 1'b0;
+                                        id_fetch_err  <= 1'b0;
+                                        id_pred_taken <= 1'b0;
                                     end
                                 end
                             end
