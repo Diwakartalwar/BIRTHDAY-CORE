@@ -49,7 +49,7 @@
     # 5. mcycleh write must suppress auto-increment (2-pass loop warms I-cache so pass 2 hits)
     addi s2, zero, 2
 mcycleh_loop:
-    addi t0, zero, -4             # 0xFFFFFFFC: +3 cycles (FETCH_REQ + 2 FETCH_WAIT hit) -> 0xFFFFFFFF at EXEC
+    addi t0, zero, -5             # 0xFFFFFFFB: +4 cycles between csrrw mcycle and csrrw mcycleh -> 0xFFFFFFFF at EXEC
     csrrw zero, mcycle, t0
     csrrw zero, mcycleh, zero
     csrrs a0, mcycleh, zero
@@ -62,7 +62,7 @@ mcycleh_loop:
     addi s2, zero, 2
 mcycle_loop:
     csrrw zero, mcycleh, zero
-    addi t0, zero, -4
+    addi t0, zero, -5
     csrrw zero, mcycle, t0
     csrrw zero, mcycle, zero
     csrrs a0, mcycleh, zero
