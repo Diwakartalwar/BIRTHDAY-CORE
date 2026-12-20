@@ -41,9 +41,12 @@ module birthday_soc #(
     output logic [31:0] pc_debug,
     output logic        trap
 );
-    logic ic_req_valid, ic_req_ready, ic_resp_valid, ic_resp_err, icache_inv;
-    logic [31:0] ic_req_addr, ic_resp_rdata;
+    logic ic_req_valid, ic_req_ready, ic_resp_valid, ic_resp_valid2, ic_resp_err, icache_inv;
+    logic [31:0] ic_req_addr, ic_resp_rdata, ic_resp_rdata2;
     logic dc_req_valid, dc_req_ready, dc_req_write, dc_resp_valid, dc_resp_err;
+    logic dc_req_valid2, dc_req_write2, dc_resp_valid2;
+    logic [31:0] dc_req_addr2, dc_req_wdata2, dc_resp_rdata2;
+    logic [3:0]  dc_req_wstrb2;
     logic dc_req_bypass, dc_req_is_lr, dc_req_is_sc, dc_req_lock;
     logic [31:0] dc_req_addr, dc_req_wdata, dc_resp_rdata;
     logic [3:0] dc_req_wstrb;
@@ -148,27 +151,35 @@ module birthday_soc #(
         end
     end
 
-    birthday_core #(.HART_ID(HART_ID)) u_core (
+    birthday_core #(.HART_ID(HART_ID), .ENABLE_SUPERVISOR(0), .ENABLE_RVC_MISA(0)) u_core (
         .clk(clk), .rst_n(rst_n),
         .i_req_valid(ic_req_valid), .i_req_ready(ic_req_ready), .i_req_addr(ic_req_addr),
-        .i_resp_valid(ic_resp_valid), .i_resp_err(ic_resp_err), .i_resp_rdata(ic_resp_rdata),
+        .i_resp_valid(ic_resp_valid), .i_resp_valid2(ic_resp_valid2),
+        .i_resp_err(ic_resp_err), .i_resp_rdata(ic_resp_rdata), .i_resp_rdata2(ic_resp_rdata2),
         .d_req_valid(dc_req_valid), .d_req_ready(dc_req_ready), .d_req_write(dc_req_write),
         .d_req_addr(dc_req_addr), .d_req_wdata(dc_req_wdata), .d_req_wstrb(dc_req_wstrb),
         .d_req_bypass(dc_req_bypass), .d_req_is_lr(dc_req_is_lr),
         .d_req_is_sc(dc_req_is_sc), .d_req_lock(dc_req_lock),
-        .d_resp_valid(dc_resp_valid), .d_resp_err(dc_resp_err), .d_resp_rdata(dc_resp_rdata),
+        .d_req_valid2(dc_req_valid2), .d_req_write2(dc_req_write2),
+        .d_req_addr2(dc_req_addr2), .d_req_wdata2(dc_req_wdata2), .d_req_wstrb2(dc_req_wstrb2),
+        .d_resp_valid(dc_resp_valid), .d_resp_valid2(dc_resp_valid2),
+        .d_resp_err(dc_resp_err), .d_resp_rdata(dc_resp_rdata), .d_resp_rdata2(dc_resp_rdata2),
         .icache_inv(icache_inv),
+        .sfence_vma(), .csr_satp(), .csr_priv_mode(), .csr_mstatus_sum(), .csr_mstatus_mxr(),
+        .i_page_fault(1'b0), .d_page_fault(1'b0),
         .irq_timer(irq_timer | timer_irq), .irq_soft(irq_soft), .irq_ext(irq_ext),
         .pc_debug(pc_debug), .trap(trap)
     );
 
-    direct_mapped_cache #(.LINES(1024), .READ_ONLY(1), .POSTED_STORE(0), .WB_DEPTH(2), .PREFETCH(1)) u_icache (
+    direct_mapped_cache #(.LINES(1024), .READ_ONLY(1), .POSTED_STORE(0), .WB_DEPTH(2), .PREFETCH(1), .DUAL_RD(1), .DUAL_RW(0)) u_icache (
         .clk(clk), .rst_n(rst_n),
         .req_valid(ic_req_valid), .req_ready(ic_req_ready), .req_write(1'b0),
         .req_addr(ic_req_addr), .req_wdata(32'b0), .req_wstrb(4'b0),
         .req_bypass(1'b0), .req_is_lr(1'b0), .req_is_sc(1'b0), .req_lock(1'b0),
+        .req_valid2(1'b0), .req_write2(1'b0), .req_addr2(32'b0), .req_wdata2(32'b0), .req_wstrb2(4'b0),
         .invalidate(icache_inv), .snoop_inv_valid(1'b0), .snoop_inv_addr(32'b0),
         .resp_valid(ic_resp_valid), .resp_err(ic_resp_err), .resp_rdata(ic_resp_rdata),
+        .resp_valid2(ic_resp_valid2), .resp_rdata2(ic_resp_rdata2),
         .mem_req_valid(ic_mem_req_valid), .mem_req_ready(ic_mem_req_ready),
         .mem_req_write(ic_mem_req_write_unused), .mem_req_addr(ic_mem_req_addr),
         .mem_req_wdata(ic_mem_req_wdata_unused), .mem_req_wstrb(ic_mem_req_wstrb_unused),
@@ -178,14 +189,17 @@ module birthday_soc #(
         .mem_resp_rdata(ic_mem_resp_rdata)
     );
 
-    direct_mapped_cache #(.LINES(1024), .READ_ONLY(0), .POSTED_STORE(1), .WB_DEPTH(8), .PREFETCH(0)) u_dcache (
+    direct_mapped_cache #(.LINES(1024), .READ_ONLY(0), .POSTED_STORE(1), .WB_DEPTH(16), .PREFETCH(0), .DUAL_RD(0), .DUAL_RW(1)) u_dcache (
         .clk(clk), .rst_n(rst_n),
         .req_valid(dcache_req_valid), .req_ready(dcache_req_ready), .req_write(dc_req_write),
         .req_addr(dc_req_addr), .req_wdata(dc_req_wdata), .req_wstrb(dc_req_wstrb),
         .req_bypass(dc_req_bypass || is_gpu_mmio), .req_is_lr(dc_req_is_lr),
         .req_is_sc(dc_req_is_sc), .req_lock(dc_req_lock),
+        .req_valid2(dc_req_valid2 && !is_dev_addr && (dc_req_addr2[31:16] != 16'h0200) && (dc_req_addr2[31:16] != 16'h0300)),
+        .req_write2(dc_req_write2), .req_addr2(dc_req_addr2), .req_wdata2(dc_req_wdata2), .req_wstrb2(dc_req_wstrb2),
         .invalidate(1'b0), .snoop_inv_valid(dcache_snoop_valid), .snoop_inv_addr(snoop_inv_addr),
         .resp_valid(dcache_resp_valid), .resp_err(dcache_resp_err), .resp_rdata(dcache_resp_rdata),
+        .resp_valid2(dc_resp_valid2), .resp_rdata2(dc_resp_rdata2),
         .mem_req_valid(dc_mem_req_valid), .mem_req_ready(dc_mem_req_ready),
         .mem_req_write(dc_mem_req_write), .mem_req_addr(dc_mem_req_addr),
         .mem_req_wdata(dc_mem_req_wdata), .mem_req_wstrb(dc_mem_req_wstrb),

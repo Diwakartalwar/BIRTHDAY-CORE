@@ -69,7 +69,7 @@ module sv32_mmu #(
     logic        resp_valid_q, resp_fault_q;
     logic [33:0] resp_paddr_q;
 
-    integer      i;
+    integer      i, ic;
 
     function automatic logic check_perm(
         input logic [7:0] flags,
@@ -112,14 +112,14 @@ module sv32_mmu #(
         tlb_hit_ppn   = 22'd0;
         tlb_hit_flags = 8'd0;
         tlb_hit_mega  = 1'b0;
-        for (i = 0; i < TLB_ENTRIES; i = i + 1) begin
-            if (tlb_valid_q[i] &&
-                (tlb_mega_q[i] ? (tlb_vpn_q[i][19:10] == req_vpn1)
-                               : (tlb_vpn_q[i] == req_vpn))) begin
+        for (ic = 0; ic < TLB_ENTRIES; ic = ic + 1) begin
+            if (tlb_valid_q[ic] &&
+                (tlb_mega_q[ic] ? (tlb_vpn_q[ic][19:10] == req_vpn1)
+                                : (tlb_vpn_q[ic] == req_vpn))) begin
                 tlb_hit       = 1'b1;
-                tlb_hit_ppn   = tlb_ppn_q[i];
-                tlb_hit_flags = tlb_flag_q[i];
-                tlb_hit_mega  = tlb_mega_q[i];
+                tlb_hit_ppn   = tlb_ppn_q[ic];
+                tlb_hit_flags = tlb_flag_q[ic];
+                tlb_hit_mega  = tlb_mega_q[ic];
             end
         end
     end

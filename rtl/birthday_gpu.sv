@@ -27,6 +27,18 @@
 //   0xB: LD   rd, [rs1 + tid*4]
 //   0xC: ST   [rs1 + tid*4], rs2
 //   0xD: TID  rd           (rd = block_base + lane_id)
+//   0xE: EXT  (funct4 = instr[15:12], imm12 = sext(instr[11:0])):
+//          0: BRA  imm12            (pc += imm12)
+//          1: BEQ  rs1, rs2, imm12  (uniform lane-0 branch)
+//          2: BNE  rs1, rs2, imm12
+//          3: BLT  rs1, rs2, imm12  (signed)
+//          4: SLT  rd, rs1, rs2     (per-lane signed <)
+//          5: SLD  rd, [rs1]        (shared scratchpad load, 256 words)
+//          6: SST  [rs1], rs2       (shared scratchpad store)
+//          7: BAR                   (lockstep warp barrier)
+//          8: ADDI rd, rs1, imm12   (per-lane add signed imm12)
+//          9: SEL  rd, rs1, rs2     (per-lane rd = rd ? rs1 : rs2)
+//          A: STX  [rs1 + rd], rs2  (per-lane global scatter store)
 //   0xF: RET               (finish warp / kernel)
 module birthday_gpu #(
     parameter integer NUM_LANES = 4
@@ -75,22 +87,26 @@ module birthday_gpu #(
     // Execution state
     logic [31:0] pc_q, block_base_q, instr_q;
     logic [31:0] vreg [0:NUM_LANES-1][0:7];
+    (* ram_style = "block" *) logic [31:0] smem [0:255];
     logic [LANE_W-1:0] lane_idx_q;
-    logic        mem_is_store_q;
+    logic        mem_is_store_q, mem_is_scatter_q;
 
-    logic [3:0]  op;
+    logic [3:0]  op, funct4;
     logic [2:0]  rd, rs1, rs2;
     logic [15:0] imm16;
+    logic [31:0] imm12_sext;
     logic [31:0] lane_tid;
     logic        lane_active;
 
-    integer l, r;
+    integer l, r, si;
 
-    assign op    = instr_q[31:28];
-    assign rd    = instr_q[26:24];
-    assign rs1   = instr_q[22:20];
-    assign rs2   = instr_q[18:16];
-    assign imm16 = instr_q[15:0];
+    assign op         = instr_q[31:28];
+    assign rd         = instr_q[26:24];
+    assign rs1        = instr_q[22:20];
+    assign rs2        = instr_q[18:16];
+    assign imm16      = instr_q[15:0];
+    assign funct4     = instr_q[15:12];
+    assign imm12_sext = {{20{instr_q[11]}}, instr_q[11:0]};
 
     assign lane_tid    = block_base_q + {{(32-LANE_W){1'b0}}, lane_idx_q};
     assign lane_active = (lane_tid < gpu_threads_q);
@@ -126,7 +142,9 @@ module birthday_gpu #(
         end else if ((state == G_MEM_REQ) && lane_active) begin
             mem_req_valid = 1'b1;
             mem_req_write = mem_is_store_q;
-            mem_req_addr  = vreg[lane_idx_q][rs1] + {lane_tid[29:0], 2'b00};
+            mem_req_addr  = mem_is_scatter_q
+                            ? (vreg[lane_idx_q][rs1] + vreg[lane_idx_q][rd])
+                            : (vreg[lane_idx_q][rs1] + {lane_tid[29:0], 2'b00});
             mem_req_wdata = vreg[lane_idx_q][rs2];
             mem_req_wstrb = mem_is_store_q ? 4'b1111 : 4'b0000;
         end
@@ -147,10 +165,13 @@ module birthday_gpu #(
             block_base_q   <= 32'd0;
             instr_q        <= 32'd0;
             lane_idx_q     <= '0;
-            mem_is_store_q <= 1'b0;
+            mem_is_store_q   <= 1'b0;
+            mem_is_scatter_q <= 1'b0;
             for (l = 0; l < NUM_LANES; l = l + 1)
                 for (r = 0; r < 8; r = r + 1)
                     vreg[l][r] <= 32'd0;
+            for (si = 0; si < 256; si = si + 1)
+                smem[si] <= 32'd0;
         end else begin
             irq_done <= 1'b0;
 
@@ -267,20 +288,87 @@ module birthday_gpu #(
                             state <= G_FETCH_REQ;
                         end
                         4'hB: begin // LD
-                            mem_is_store_q <= 1'b0;
-                            lane_idx_q     <= '0;
-                            state          <= G_MEM_REQ;
+                            mem_is_store_q   <= 1'b0;
+                            mem_is_scatter_q <= 1'b0;
+                            lane_idx_q       <= '0;
+                            state            <= G_MEM_REQ;
                         end
                         4'hC: begin // ST
-                            mem_is_store_q <= 1'b1;
-                            lane_idx_q     <= '0;
-                            state          <= G_MEM_REQ;
+                            mem_is_store_q   <= 1'b1;
+                            mem_is_scatter_q <= 1'b0;
+                            lane_idx_q       <= '0;
+                            state            <= G_MEM_REQ;
                         end
                         4'hD: begin // TID
                             for (l = 0; l < NUM_LANES; l = l + 1)
                                 vreg[l][rd] <= block_base_q + l;
                             pc_q  <= pc_q + 32'd4;
                             state <= G_FETCH_REQ;
+                        end
+                        4'hE: begin // Extended shader ISA (branches, scratchpad, barrier, scatter)
+                            case (funct4)
+                                4'h0: begin // BRA
+                                    pc_q  <= pc_q + imm12_sext;
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'h1: begin // BEQ (uniform lane 0)
+                                    pc_q  <= (vreg[0][rs1] == vreg[0][rs2]) ? (pc_q + imm12_sext) : (pc_q + 32'd4);
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'h2: begin // BNE (uniform lane 0)
+                                    pc_q  <= (vreg[0][rs1] != vreg[0][rs2]) ? (pc_q + imm12_sext) : (pc_q + 32'd4);
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'h3: begin // BLT (uniform lane 0, signed)
+                                    pc_q  <= ($signed(vreg[0][rs1]) < $signed(vreg[0][rs2])) ? (pc_q + imm12_sext) : (pc_q + 32'd4);
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'h4: begin // SLT
+                                    for (l = 0; l < NUM_LANES; l = l + 1)
+                                        vreg[l][rd] <= ($signed(vreg[l][rs1]) < $signed(vreg[l][rs2])) ? 32'd1 : 32'd0;
+                                    pc_q  <= pc_q + 32'd4;
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'h5: begin // SLD (shared scratchpad load)
+                                    for (l = 0; l < NUM_LANES; l = l + 1)
+                                        vreg[l][rd] <= smem[vreg[l][rs1][7:0]];
+                                    pc_q  <= pc_q + 32'd4;
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'h6: begin // SST (shared scratchpad store)
+                                    for (l = 0; l < NUM_LANES; l = l + 1)
+                                        if ((block_base_q + l) < gpu_threads_q)
+                                            smem[vreg[l][rs1][7:0]] <= vreg[l][rs2];
+                                    pc_q  <= pc_q + 32'd4;
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'h7: begin // BAR (lockstep barrier)
+                                    pc_q  <= pc_q + 32'd4;
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'h8: begin // ADDI
+                                    for (l = 0; l < NUM_LANES; l = l + 1)
+                                        vreg[l][rd] <= vreg[l][rs1] + imm12_sext;
+                                    pc_q  <= pc_q + 32'd4;
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'h9: begin // SEL (rd = rd ? rs1 : rs2)
+                                    for (l = 0; l < NUM_LANES; l = l + 1)
+                                        vreg[l][rd] <= (vreg[l][rd] != 32'd0) ? vreg[l][rs1] : vreg[l][rs2];
+                                    pc_q  <= pc_q + 32'd4;
+                                    state <= G_FETCH_REQ;
+                                end
+                                4'hA: begin // STX (scatter store to [rs1 + rd])
+                                    mem_is_store_q   <= 1'b1;
+                                    mem_is_scatter_q <= 1'b1;
+                                    lane_idx_q       <= '0;
+                                    state            <= G_MEM_REQ;
+                                end
+                                default: begin
+                                    pc_q  <= pc_q + 32'd4;
+                                    state <= G_FETCH_REQ;
+                                end
+                            endcase
                         end
                         default: begin // RET
                             if ((block_base_q + NUM_LANES) < gpu_threads_q) begin

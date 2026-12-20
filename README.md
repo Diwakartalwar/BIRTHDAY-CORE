@@ -11,19 +11,20 @@ clock controller**.
 
 ## Highlights
 
-- **Single-core performance**: **`1.3326` CPI (`~1.060 DMIPS/MHz`)** on Dhrystone
-  (up **5.1×** from the original `0.208 DMIPS/MHz` baseline; `75.04%` of cycles
-  retire useful instructions).
+- **Single-core performance**: **`0.6663` CPI / `1.5008` IPC (`~2.119 DMIPS/MHz`)**
+  on Dhrystone (up **10.2×** from the original `0.208 DMIPS/MHz` baseline;
+  `134,268` cycles for 500 runs, `201,506` retired instructions).
 - **Quad-core coherent SMP**: 4 × RV32IMA cores sharing unified memory via a
   round-robin crossbar with write-invalidate D-cache snoop coherency, locked
   `AMO*.W` read-modify-write, and race-free `LR.W`/`SC.W` reservation tracking.
 - **Unified-memory APU**: CPU core dispatches programmable 32-bit compute shader
   kernels (`C[i] = A[i] * B[i] + 10` FMA tested) to the 4-lane GPU over shared
   memory via MMIO (`0x0300_xxxx`).
-- **OS / Virtual Memory ready**: Synthesizable `sv32_mmu` (2-level page-table
-  walker, 16-entry TLB, 4 KiB pages + 4 MiB superpages, `SFENCE.VMA`, S/U
-  permission checks). *(Standalone module — S/U CSR integration into
-  `birthday_core` is the next step for full Linux boot.)*
+- **OS / Linux-ready SoC (`rtl/birthday_soc_linux.sv`)**: RV32IMASU mode
+  (`ENABLE_SUPERVISOR=1`, `misa = 0x4014_1101`) with dual `sv32_mmu` instances,
+  CLINT (`MSIP`/`mtimecmp`/`mtime`), `birthday_plic`, and `ns16550a` UART
+  (`birthday_uart16550`). Verified end-to-end with M→S `MRET`, 2-level PTW,
+  `SFENCE.VMA`, delegated `scause=13` page fault, and `SRET`.
 
 ## Architecture (`speed1` branch)
 
@@ -31,13 +32,15 @@ clock controller**.
 - **ISA**: RV32I + RV32M + RV32A + Zicsr + Zifencei (`misa = 0x4000_1101`).
   - `FENCE` is a NOP; `FENCE.I` flushes the pipeline, BTB/RAS, and I-cache.
   - Parameterized `HART_ID` returned by `mhartid` (`0xF14`).
-- **Pipeline**: In-order 5-stage (`IF`, `ID`, `EX`, `MEM`, `WB`) with full
-  forwarding, load-use/`SC` stalls, decoupled **2-entry IF skid FIFO** (breaks
-  cross-cache `dcache.hit -> icache.ram_rd_en` critical path), and full
-  `d_req_ready` backpressure support.
-- **Branch prediction**: **64-entry 2-bit BHT + direct-mapped BTB** +
-  **16-entry Return Address Stack (RAS)** following RISC-V link-register rules
-  (`x1`/`x5`).
+- **Pipeline**: **2-wide in-order superscalar** 5-stage (`IF`, `ID`, `EX`, `MEM`,
+  `WB`) with dual-bank 64-bit fetch, 4-entry `ibuf` + **zero-cycle `IF→ID`
+  bypass**, full forwarding (`MEM1 > MEM0 > WB1 > WB0 > regs`), acyclic
+  `EX0↔EX1` cascade, slot-swapped `(ALU, MEM/BR/JAL/JALR)` pairing, dual
+  `(MEM, MEM)` issue with zero-cycle Pipe 1 replay, load-use/`SC` stalls, and
+  full `d_req_ready` backpressure support.
+- **Branch prediction**: **512-entry direct-mapped BTB + 512-entry gshare
+  2-bit PHT** (9-bit GHR) + **16-entry Return Address Stack (RAS)** with
+  `EX→IF` call/ret bypass following RISC-V link-register rules (`x1`/`x5`).
 - **RV32M (`rtl/birthday_muldiv.sv`)**: **1-cycle** signed 33×33 multiplier for
   `MUL*`; restoring divider with **leading-zero skip** and early exit for
   div-by-zero, signed overflow, and `|a| < |b|`.
@@ -45,25 +48,32 @@ clock controller**.
   `mscratch`, `mepc`, `mcause`, `mtval`, `mip`, `mcycle`/`h`, `minstret`/`h`,
   `mhartid`). Misaligned accesses trap cleanly.
 
-### Memory & caches (`rtl/direct_mapped_cache.sv`, `rtl/birthday_xbar.sv`)
+### Memory & caches (`rtl/direct_mapped_cache.sv`, `rtl/shared_cache.sv`, `rtl/birthday_xbar.sv`)
 - Separate **4 KiB** (1024 × 32-bit) BRAM-inferred direct-mapped L1 I/D caches
-  with 1-cycle back-to-back read hits.
-- **D-cache**: Write-through, **8-entry posted write FIFO** for RAM stores
-  (`addr[31:28] == 4'h0`), synchronous drain before read misses/MMIO/atomics,
-  bypass support (`LR`/`SC`/`AMO` and GPU MMIO `0x0300_xxxx`), and **snoop
-  invalidation** port.
-- **I-cache**: Read-only with **sequential next-line prefetch** (aborts on
-  `invalidate`/`FENCE.I`).
+  with even/odd word banks and 1-cycle back-to-back read hits.
+- **D-cache (`DUAL_RW`)**: Dual-issue RAM loads/stores (`(L,L)`, `(S,S)`, `(L,S)`,
+  `(S,L)`) with a mirrored dual-read copy for conflict-free `(L,L)` pairs,
+  write-through **16-entry posted write FIFO** (`addr[31:28] == 4'h0`),
+  synchronous drain before read misses/MMIO/atomics, bypass support
+  (`LR`/`SC`/`AMO` and GPU MMIO `0x0300_xxxx`), and **snoop invalidation**.
+- **I-cache (`DUAL_RD`)**: Read-only 64-bit dual-word fetch (`addr`, `addr+4`)
+  with **sequential next-line prefetch** (aborts on `invalidate`/`FENCE.I`).
+- **L2 & L3 / APU-LLC (`shared_cache`)**: 2-way set-associative BRAM caches with
+  LRU replacement — write-through **L2** for the CPU cluster and write-back
+  shared **L3/APU-LLC** unifying CPU and GPU traffic.
 - **Crossbar (`birthday_xbar`)**: Parameterized N-to-1 round-robin arbiter with
   write-invalidate snoop broadcast, atomic bus lock (`m_req_lock`), and
   serialized `LR.W`/`SC.W` reservation tracking.
 
 ### GPU & APU (`rtl/birthday_gpu.sv`, `rtl/birthday_apu.sv`)
-- **4-lane SIMT/SIMD compute GPU** (inspired by `tiny-gpu`; original
-  synthesizable RTL):
-  - 4 lanes × 8 × 32-bit vector registers (`r5–r7` preloaded with kernel args).
+- **Parameterized 4/8-lane SIMT/SIMD compute GPU** (inspired by `tiny-gpu`;
+  original synthesizable RTL):
+  - `NUM_LANES` × 8 × 32-bit vector registers (`r5–r7` preloaded with kernel
+    args) + **256-word on-chip shared scratchpad (`smem`)**.
   - Shader ISA: `NOP`, `MOVI`, `ADD`, `SUB`, `MUL`, `FMA`, `AND`, `OR`, `XOR`,
-    `SHL`, `SHR`, `LD`, `ST`, `TID`, `RET`.
+    `SHL`, `SHR`, `LD`, `ST`, `TID`, `RET`, plus extended `0xE` ops:
+    `BRA`/`BEQ`/`BNE`/`BLT`, `SLT`, `SLD`/`SST`, `BAR`, `ADDI`, `SEL`, `STX`
+    (scatter store for framebuffer rendering).
   - Dispatches multi-warp kernels from unified shared memory and raises
     `irq_done` on completion.
 - **`birthday_apu`**: Integrates `birthday_multicore` (4 cores), `birthday_gpu`
@@ -92,14 +102,15 @@ clock controller**.
 
 ```text
 rtl/
-  birthday_core.sv        5-stage RV32IMA pipeline (BHT+BTB, 16-entry RAS)
+  birthday_core.sv        2-wide RV32IMA pipeline (512-entry BTB/PHT, 16-entry RAS)
   birthday_muldiv.sv      1-cycle MUL* + leading-zero-skip DIV/REM
-  direct_mapped_cache.sv  4 KiB BRAM cache (8-entry WB FIFO, prefetch, snoop)
+  direct_mapped_cache.sv  4 KiB BRAM L1 cache (DUAL_RD/DUAL_RW, 16-entry WB FIFO)
+  shared_cache.sv         2-way set-associative BRAM L2/L3 cache (LRU, WT/WB)
   birthday_soc.sv         Single core + caches + timer + UART + BOOST_CTRL
   birthday_xbar.sv        N-to-1 round-robin xbar + snoop + lock + LR/SC
   birthday_multicore.sv   Quad-core coherent SMP cluster
   birthday_gpu.sv         4-lane SIMT/SIMD compute GPU core
-  birthday_apu.sv         Unified-memory APU (4-core CPU + 4-lane GPU + clk mux)
+  birthday_apu.sv         Unified-memory APU (4-core CPU + L2 + L3/LLC + GPU)
   birthday_clk_ctrl.sv    Glitch-free base/boost clock mux
   sv32_mmu.sv             Sv32 2-level MMU + 16-entry TLB
   rv32c_expand.sv         RV32C 16->32-bit decompressor
@@ -121,11 +132,14 @@ docs/
 |---|---|---|
 | Directed core suite (`run_tests.bat`) | **8 / 8 PASS** | `smoke`, `traps`, `rv32i_a`, `rv32i_b`, `irq`, `m`, `bus`, `csr` |
 | Official `riscv-tests` (`tools/run_riscv_tests.py`) | **64 / 67 PASS** | All mandatory tests pass; 3 failures are optional `breakpoint` (Sdtrig), `pmpaddr` (PMP), and `ma_data` (hardware misaligned) |
-| `tb_dhrystone.sv` | **PASS** | `268,531` cycles, **`cpi = 1.3326`**, **`~1.060 DMIPS/MHz`** (I-cache `99.89%`, D-cache read `99.89%`) |
-| `tb_multicore.sv` / `tb_multicore_amo.sv` | **PASS** | 4-core SMP, `AMOADD=40/40`, `LR`/`SC` spinlock `20/20`, snoop coherency |
-| `tb_multicore_stress.sv` | **PASS** | Randomized 1–4 cycle latency + random backpressure + SVA + `x0 == 0` |
-| `tb_apu.sv` | **PASS** | 4-core CPU + 4-lane GPU, 8-thread FMA shader kernel, UART `"APU"` |
-| `tb_soc_periph.sv` | **PASS** | Software `BOOST_CTRL` switch (`500 → 875 MHz`) + UART `"OK"` + SVA |
+| `tb_dhrystone.sv` | **PASS** | `134,268` cycles, **`cpi = 0.6663`**, **`ipc = 1.5008`**, **`~2.119 DMIPS/MHz`** (`0` store stalls, `208` D-load stalls) |
+| `tb_linux_soc.sv` | **PASS** | RV32IMASU (`misa=0x40141101`), PLIC claim=2, Sv32 2-level PTW, `scause=13`+`SRET`, `ns16550a` `"LNX"` |
+| `tb_gpu_gfx.sv` | **PASS** | 8 lanes, 256-thread 16×16 shader (`SST/SLD/BAR/SEL/ADDI/BNE/STX`, `3,329` cycles, `gpu_checker.ppm`) |
+| `tb_rvc_shim.sv` | **PASS** | 5 checks (aligned, high-half, word-straddle, illegal) |
+| `tb_multicore.sv` / `tb_multicore_amo.sv` | **PASS** | 4-core SMP (`377` cycles), `AMOADD=40/40`, `LR`/`SC` spinlock `20/20`, snoop coherency |
+| `tb_multicore_stress.sv` | **PASS** | Randomized 1–4 cycle latency + random backpressure + SVA + `x0 == 0` (`2,504` cycles) |
+| `tb_apu.sv` / `tb_apu_stress.sv` | **PASS** | 4-core + L2 + L3/LLC + GPU (`514` cycles); stress: `AMO=15/15`, `FMA=8/8`, UART `"APU"` |
+| `tb_soc_periph.sv` | **PASS** | Software `BOOST_CTRL` switch (`500 → 875 MHz`) + UART `"OK"` + SVA (`53` cycles) |
 | `tb_clk_ctrl.sv` | **PASS** | Glitch-free `500.00 → 875.66 MHz` (`1.751×`) |
 | `tb_sv32_mmu.sv` | **PASS** | 4 KiB PTW, 4 MiB superpage, TLB hit/fault, `SUM`, `SFENCE.VMA` |
 | `tb_rv32c.sv` | **PASS** | 21 compressed + illegal + passthrough checks |

@@ -145,7 +145,7 @@ module tb_dhrystone;
                 // Mutually-exclusive cycle cause attribution (sum == win_cycles)
                 win_cycles <= win_cycles + 64'd1;
                 if (dut.u_core.mem_commit_ok) begin
-                    cyc_retire <= cyc_retire + 64'd1;
+                    cyc_retire <= cyc_retire + ((dut.u_core.mem1_valid && !dut.u_core.mem1_replay_now) ? 64'd2 : 64'd1);
                 end else if (dut.u_core.stall_mem) begin
                     if (dut.u_core.mem_is_store)
                         cyc_store <= cyc_store + 64'd1;
@@ -201,7 +201,10 @@ module tb_dhrystone;
                                 $write("%c", htif_ch);
                             end
                             mem[fromhost_addr[17:2]] <= 32'd1;
-                            dut.u_dcache.valid_array[fromhost_addr[9:2]] <= 1'b0;
+                            if (fromhost_addr[2])
+                                dut.u_dcache.valid_odd[fromhost_addr[11:3]]  <= 1'b0;
+                            else
+                                dut.u_dcache.valid_even[fromhost_addr[11:3]] <= 1'b0;
                         end
                     end
                 end
@@ -235,10 +238,10 @@ module tb_dhrystone;
             if (done_kind == 2'd1) begin
                 if (done_tohost_val == 32'd1) begin
                     $display("PASS %s tohost=0x%08h total_cycles=%0d", hex_path, done_tohost_val, total_cycles);
-                    $display("DHRY_USER_TIME=%0d win_cycles=%0d insns_retired=%0d sum_causes=%0d cpi=%0.4f",
+                    $display("DHRY_USER_TIME=%0d win_cycles=%0d insns_retired=%0d cpi=%0.4f ipc=%0.4f",
                              mem[user_time_addr[17:2]], win_cycles, cyc_retire,
-                             (cyc_retire + cyc_icache + cyc_dload + cyc_store + cyc_load_use + cyc_br_flush + cyc_muldiv + cyc_csr_drain + cyc_other),
-                             (cyc_retire != 0) ? ($itor(win_cycles) / $itor(cyc_retire)) : 0.0);
+                             (cyc_retire != 0) ? ($itor(win_cycles) / $itor(cyc_retire)) : 0.0,
+                             (win_cycles != 0) ? ($itor(cyc_retire) / $itor(win_cycles)) : 0.0);
                     print_row("retire",            cyc_retire);
                     print_row("I-cache stall",     cyc_icache);
                     print_row("D-cache load stall", cyc_dload);
