@@ -17,7 +17,13 @@
 module birthday_core #(
     parameter logic [31:0] HART_ID           = 32'd0,
     parameter integer      ENABLE_SUPERVISOR = 0,
-    parameter integer      ENABLE_RVC_MISA   = 0
+    parameter integer      ENABLE_RVC_MISA   = 0,
+    parameter integer      ENABLE_BITMANIP   = 1,
+    parameter integer      ENABLE_PMP        = 1,
+    parameter integer      NUM_PMP           = 16,
+    parameter integer      ENABLE_TRIG       = 1,
+    parameter integer      ENABLE_DEBUG      = 1,
+    parameter integer      ENABLE_MISALIGNED_DATA = 1
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -64,6 +70,16 @@ module birthday_core #(
     input  logic        irq_soft,
     input  logic        irq_ext,
 
+    input  logic        dbg_halt_req,
+    input  logic        dbg_resume_req,
+    output logic        dbg_halted,
+    input  logic        dbg_reg_req,
+    input  logic        dbg_reg_write,
+    input  logic [15:0] dbg_reg_addr,
+    input  logic [31:0] dbg_reg_wdata,
+    output logic [31:0] dbg_reg_rdata,
+    output logic        dbg_reg_ready,
+
     output logic [31:0] pc_debug,
     output logic        trap
 );
@@ -80,6 +96,18 @@ module birthday_core #(
 
     typedef enum logic [1:0] {AMO_IDLE, AMO_RD_WAIT, AMO_WR_SEND, AMO_ERR} amo_t;
     amo_t amo_state;
+
+    // Hardware misaligned load/store 2-beat state machine
+    typedef enum logic [1:0] {MA_IDLE, MA_BEAT1_WAIT, MA_BEAT2_SEND} ma_t;
+    ma_t         ma_state;
+    logic [31:0] ma_lo_q;
+    logic        ex_is_ma_ld, ex_is_ma_st, ex_is_ma_cross, ex_ma_busy;
+    logic [7:0]  ex_ma_wstrb64;
+    logic [63:0] ex_ma_wdata64;
+    logic [63:0] mem_ma_shifted64;
+    logic [31:0] mem_ma_load_val;
+    logic        mem_is_ma_cross, mem_is_ma_cross_q;
+    logic [31:0] mem_ma_lo_q;
 
     localparam logic [31:0] MISA_VAL     = ((ENABLE_SUPERVISOR != 0) ? 32'h4014_1101 : 32'h4000_1101) |
                                            ((ENABLE_RVC_MISA != 0)   ? 32'h0000_0004 : 32'h0000_0000);
@@ -98,6 +126,28 @@ module birthday_core #(
     logic [31:0] mcycle_lo, mcycle_hi, minstret_lo, minstret_hi;
     logic [31:0] next_pc_q;
     logic        halted_q;
+
+    // PMP state (RV32: 16 entries, pmpcfg0..3 + pmpaddr0..15, grain G=0 / 4-byte)
+    logic [7:0]  pmpcfg_q  [0:15];
+    logic [31:0] pmpaddr_q [0:15];
+    logic        ex_pmp_i_deny, ex_pmp_d_deny, ex1_pmp_d_deny, pmp_any_en;
+    logic        ex_pmp_d_r_deny, ex_pmp_d_w_deny, ex1_pmp_d_r_deny, ex1_pmp_d_w_deny;
+    integer      pmp_i;
+
+    // Sdtrig hardware trigger state (1 mcontrol trigger, type=2)
+    logic [31:0] tdata1_q, tdata2_q;
+    logic        trig_priv_en, ex_trig_exec_hit, ex_trig_load_hit, ex_trig_store_hit;
+    logic        ex_trig_hit, ex_trig_to_dbg;
+    logic [31:0] ex_trig_tval;
+
+    // Hardware debug mode state (RISC-V Debug Spec 0.13 minimal)
+    logic [31:0] dcsr_q, dpc_q, dscratch0_q, dscratch1_q;
+    logic        debug_mode_q, dbg_step_pending_q, dbg_ebreak_to_dbg;
+    logic        dbg_halt_now, dbg_ex_enter, dbg_step_done;
+    logic [31:0] dbg_csr_rdata;
+    logic [11:0] dbg_csr_addr;
+    logic [4:0]  dbg_gpr_idx;
+    logic        dbg_is_gpr, dbg_is_csr;
 
     // Compatibility probe signals
     logic [2:0]  state;
@@ -660,10 +710,50 @@ module birthday_core #(
     assign ex_eff_off        = ex_eff_addr[1:0];
     assign ex_eff_off1       = ex_eff_addr[1];
     assign mtvec_base        = {mtvec[31:2], 2'b00};
-    assign ex_jump_aligned   = (ex_jump_target[1:0] == 2'b00);
-    assign ex_branch_aligned = (ex_branch_target[1:0] == 2'b00);
+    assign ex_jump_aligned   = (ENABLE_RVC_MISA != 0) ? !ex_jump_target[0]   : (ex_jump_target[1:0] == 2'b00);
+    assign ex_branch_aligned = (ENABLE_RVC_MISA != 0) ? !ex_branch_target[0] : (ex_branch_target[1:0] == 2'b00);
     assign ex_eff_half_ok    = !ex_eff_addr[0];
     assign ex_eff_word_ok    = (ex_eff_addr[1:0] == 2'b00);
+
+    // Misaligned load/store classification & 64-bit byte-aligned shift helpers
+    assign ex_is_ma_ld = (ENABLE_MISALIGNED_DATA != 0) && ex_valid && !ex_fetch_err && (ex_opcode == 7'b0000011) &&
+                         ((((ex_funct3 == 3'b001) || (ex_funct3 == 3'b101)) && ex_eff_addr[0]) ||
+                          ((ex_funct3 == 3'b010) && (ex_eff_addr[1:0] != 2'b00)));
+    assign ex_is_ma_st = (ENABLE_MISALIGNED_DATA != 0) && ex_valid && !ex_fetch_err && (ex_opcode == 7'b0100011) &&
+                         (((ex_funct3 == 3'b001) && ex_eff_addr[0]) ||
+                          ((ex_funct3 == 3'b010) && (ex_eff_addr[1:0] != 2'b00)));
+    assign ex_ma_wstrb64 = ((ex_funct3 == 3'b001 || ex_funct3 == 3'b101) ? 8'h03 : 8'h0F) << ex_eff_off;
+    assign ex_ma_wdata64 = {32'd0, fwd_rs2} << ({ex_eff_off, 3'b000});
+    assign ex_is_ma_cross = (ex_is_ma_ld || ex_is_ma_st) && (ex_ma_wstrb64[7:4] != 4'b0000);
+    assign ex_ma_busy     = ex_is_ma_cross && ((ma_state == MA_IDLE) || (ma_state == MA_BEAT1_WAIT));
+
+    // Synthesizable Zbb bit-manipulation helper functions
+    function automatic logic [31:0] bm_clz(input logic [31:0] x);
+        integer bi; logic f;
+        begin bm_clz = 32'd32; f = 1'b0; for (bi = 31; bi >= 0; bi = bi - 1) if (!f && x[bi]) begin bm_clz = 31 - bi; f = 1'b1; end end
+    endfunction
+    function automatic logic [31:0] bm_ctz(input logic [31:0] x);
+        integer bi; logic f;
+        begin bm_ctz = 32'd32; f = 1'b0; for (bi = 0; bi < 32; bi = bi + 1) if (!f && x[bi]) begin bm_ctz = bi; f = 1'b1; end end
+    endfunction
+    function automatic logic [31:0] bm_cpop(input logic [31:0] x);
+        integer bi; logic [31:0] s;
+        begin s = 32'd0; for (bi = 0; bi < 32; bi = bi + 1) s = s + {31'd0, x[bi]}; bm_cpop = s; end
+    endfunction
+    function automatic logic [31:0] bm_orc_b(input logic [31:0] x);
+        begin
+            bm_orc_b = {{8{|x[31:24]}}, {8{|x[23:16]}}, {8{|x[15:8]}}, {8{|x[7:0]}}};
+        end
+    endfunction
+    function automatic logic [31:0] bm_rev8(input logic [31:0] x);
+        begin bm_rev8 = {x[7:0], x[15:8], x[23:16], x[31:24]}; end
+    endfunction
+    function automatic logic [31:0] bm_rol(input logic [31:0] x, input logic [4:0] sh);
+        begin bm_rol = (sh == 5'd0) ? x : ((x << sh) | (x >> (6'd32 - {1'b0, sh}))); end
+    endfunction
+    function automatic logic [31:0] bm_ror(input logic [31:0] x, input logic [4:0] sh);
+        begin bm_ror = (sh == 5'd0) ? x : ((x >> sh) | (x << (6'd32 - {1'b0, sh}))); end
+    endfunction
 
     always_comb begin
         ex_alu_y        = 32'b0;
@@ -680,10 +770,27 @@ module birthday_core #(
                     3'b100: ex_alu_y = fwd_rs1 ^ ex_imm;
                     3'b110: ex_alu_y = fwd_rs1 | ex_imm;
                     3'b111: ex_alu_y = fwd_rs1 & ex_imm;
-                    3'b001: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 << ex_shamt_i; else ex_alu_illegal = 1'b1;
-                    3'b101: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 >> ex_shamt_i;
-                            else if (ex_funct7 == 7'b0100000) ex_alu_y = $unsigned($signed(fwd_rs1) >>> ex_shamt_i);
-                            else ex_alu_illegal = 1'b1;
+                    3'b001: begin
+                        if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 << ex_shamt_i;
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110000) && (ex_rs2_idx == 5'd0)) ex_alu_y = bm_clz(fwd_rs1);
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110000) && (ex_rs2_idx == 5'd1)) ex_alu_y = bm_ctz(fwd_rs1);
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110000) && (ex_rs2_idx == 5'd2)) ex_alu_y = bm_cpop(fwd_rs1);
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110000) && (ex_rs2_idx == 5'd4)) ex_alu_y = {{24{fwd_rs1[7]}}, fwd_rs1[7:0]};
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110000) && (ex_rs2_idx == 5'd5)) ex_alu_y = {{16{fwd_rs1[15]}}, fwd_rs1[15:0]};
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0010100)) ex_alu_y = fwd_rs1 | (32'd1 << ex_shamt_i);  // BSETI
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0100100)) ex_alu_y = fwd_rs1 & ~(32'd1 << ex_shamt_i); // BCLRI
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110100)) ex_alu_y = fwd_rs1 ^ (32'd1 << ex_shamt_i);  // BINVI
+                        else ex_alu_illegal = 1'b1;
+                    end
+                    3'b101: begin
+                        if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 >> ex_shamt_i;
+                        else if (ex_funct7 == 7'b0100000) ex_alu_y = $unsigned($signed(fwd_rs1) >>> ex_shamt_i);
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110000)) ex_alu_y = bm_ror(fwd_rs1, ex_shamt_i); // RORI
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0010100) && (ex_rs2_idx == 5'd7)) ex_alu_y = bm_orc_b(fwd_rs1); // ORC.B
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110100) && (ex_rs2_idx == 5'd24)) ex_alu_y = bm_rev8(fwd_rs1); // REV8
+                        else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0100100)) ex_alu_y = {31'd0, fwd_rs1[ex_shamt_i]}; // BEXTI
+                        else ex_alu_illegal = 1'b1;
+                    end
                     default: ex_alu_illegal = 1'b1;
                 endcase
             end
@@ -695,15 +802,37 @@ module birthday_core #(
                         3'b000: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 + fwd_rs2;
                                 else if (ex_funct7 == 7'b0100000) ex_alu_y = fwd_rs1 - fwd_rs2;
                                 else ex_alu_illegal = 1'b1;
-                        3'b001: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 << ex_shamt_r; else ex_alu_illegal = 1'b1;
-                        3'b010: if (ex_funct7 == 7'b0000000) ex_alu_y = ($signed(fwd_rs1) < $signed(fwd_rs2)) ? 32'd1 : 32'd0; else ex_alu_illegal = 1'b1;
+                        3'b001: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 << ex_shamt_r;
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110000)) ex_alu_y = bm_rol(fwd_rs1, ex_shamt_r); // ROL
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0010100)) ex_alu_y = fwd_rs1 | (32'd1 << ex_shamt_r); // BSET
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0100100)) ex_alu_y = fwd_rs1 & ~(32'd1 << ex_shamt_r); // BCLR
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110100)) ex_alu_y = fwd_rs1 ^ (32'd1 << ex_shamt_r); // BINV
+                                else ex_alu_illegal = 1'b1;
+                        3'b010: if (ex_funct7 == 7'b0000000) ex_alu_y = ($signed(fwd_rs1) < $signed(fwd_rs2)) ? 32'd1 : 32'd0;
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0010000)) ex_alu_y = (fwd_rs1 << 1) + fwd_rs2; // SH1ADD
+                                else ex_alu_illegal = 1'b1;
                         3'b011: if (ex_funct7 == 7'b0000000) ex_alu_y = (fwd_rs1 < fwd_rs2) ? 32'd1 : 32'd0; else ex_alu_illegal = 1'b1;
-                        3'b100: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 ^ fwd_rs2; else ex_alu_illegal = 1'b1;
+                        3'b100: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 ^ fwd_rs2;
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0100000)) ex_alu_y = ~(fwd_rs1 ^ fwd_rs2); // XNOR
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0010000)) ex_alu_y = (fwd_rs1 << 2) + fwd_rs2; // SH2ADD
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0000101)) ex_alu_y = ($signed(fwd_rs1) < $signed(fwd_rs2)) ? fwd_rs1 : fwd_rs2; // MIN
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0000100) && (ex_rs2_idx == 5'd0)) ex_alu_y = {16'd0, fwd_rs1[15:0]}; // ZEXT.H
+                                else ex_alu_illegal = 1'b1;
                         3'b101: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 >> ex_shamt_r;
                                 else if (ex_funct7 == 7'b0100000) ex_alu_y = $unsigned($signed(fwd_rs1) >>> ex_shamt_r);
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0110000)) ex_alu_y = bm_ror(fwd_rs1, ex_shamt_r); // ROR
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0000101)) ex_alu_y = (fwd_rs1 < fwd_rs2) ? fwd_rs1 : fwd_rs2; // MINU
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0100100)) ex_alu_y = {31'd0, fwd_rs1[ex_shamt_r]}; // BEXT
                                 else ex_alu_illegal = 1'b1;
-                        3'b110: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 | fwd_rs2; else ex_alu_illegal = 1'b1;
-                        3'b111: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 & fwd_rs2; else ex_alu_illegal = 1'b1;
+                        3'b110: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 | fwd_rs2;
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0100000)) ex_alu_y = fwd_rs1 | ~fwd_rs2; // ORN
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0010000)) ex_alu_y = (fwd_rs1 << 3) + fwd_rs2; // SH3ADD
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0000101)) ex_alu_y = ($signed(fwd_rs1) >= $signed(fwd_rs2)) ? fwd_rs1 : fwd_rs2; // MAX
+                                else ex_alu_illegal = 1'b1;
+                        3'b111: if (ex_funct7 == 7'b0000000) ex_alu_y = fwd_rs1 & fwd_rs2;
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0100000)) ex_alu_y = fwd_rs1 & ~fwd_rs2; // ANDN
+                                else if ((ENABLE_BITMANIP != 0) && (ex_funct7 == 7'b0000101)) ex_alu_y = (fwd_rs1 >= fwd_rs2) ? fwd_rs1 : fwd_rs2; // MAXU
+                                else ex_alu_illegal = 1'b1;
                         default: ex_alu_illegal = 1'b1;
                     endcase
                 end
@@ -733,6 +862,154 @@ module birthday_core #(
         .start(md_start), .op(ex_funct3), .a(fwd_rs1), .b(fwd_rs2),
         .done(md_done), .y(md_y)
     );
+
+    // PMP address-match & permission checker (combinational, grain G=0)
+    function automatic logic pmp_match_addr(
+        input logic [31:0] addr_w,
+        input logic [31:0] entry_addr,
+        input logic [31:0] prev_addr,
+        input logic [1:0]  cfg_a
+    );
+        logic [31:0] napot_mask;
+        begin
+            case (cfg_a)
+                2'b00:   pmp_match_addr = 1'b0; // OFF
+                2'b01:   pmp_match_addr = (addr_w >= prev_addr) && (addr_w < entry_addr); // TOR
+                2'b10:   pmp_match_addr = (addr_w == entry_addr); // NA4
+                2'b11: begin // NAPOT
+                    napot_mask = ~(entry_addr ^ (entry_addr + 32'd1));
+                    pmp_match_addr = ((addr_w & napot_mask) == (entry_addr & napot_mask));
+                end
+                default: pmp_match_addr = 1'b0;
+            endcase
+        end
+    endfunction
+
+    function automatic logic pmp_check_deny(
+        input logic [31:0] phys_addr,
+        input logic        is_exec,
+        input logic        is_write,
+        input logic        is_read,
+        input logic [1:0]  priv
+    );
+        logic [31:0] addr_w, prev_w;
+        logic        matched, allow;
+        logic [7:0]  cfg;
+        integer      k;
+        begin
+            addr_w  = {2'b00, phys_addr[31:2]};
+            matched = 1'b0;
+            allow   = (priv == 2'b11); // Default: M-mode allow, S/U-mode deny
+            for (k = 0; k < 16; k = k + 1) begin
+                if (!matched && (k < NUM_PMP)) begin
+                    prev_w = (k == 0) ? 32'd0 : pmpaddr_q[k - 1];
+                    cfg    = pmpcfg_q[k];
+                    if (pmp_match_addr(addr_w, pmpaddr_q[k], prev_w, cfg[4:3])) begin
+                        matched = 1'b1;
+                        if ((priv == 2'b11) && !cfg[7]) begin
+                            allow = 1'b1; // Unlocked M-mode always permitted
+                        end else begin
+                            allow = (is_exec  && cfg[2]) ||
+                                    (is_write && cfg[1]) ||
+                                    (is_read  && cfg[0]);
+                        end
+                    end
+                end
+            end
+            pmp_check_deny = !allow;
+        end
+    endfunction
+
+    always_comb begin
+        pmp_any_en = 1'b0;
+        for (pmp_i = 0; pmp_i < 16; pmp_i = pmp_i + 1)
+            if (pmp_i < NUM_PMP && pmpcfg_q[pmp_i][4:3] != 2'b00)
+                pmp_any_en = 1'b1;
+    end
+
+    always_comb begin
+        ex_pmp_i_deny    = 1'b0;
+        ex_pmp_d_r_deny  = 1'b0;
+        ex_pmp_d_w_deny  = 1'b0;
+        ex1_pmp_d_r_deny = 1'b0;
+        ex1_pmp_d_w_deny = 1'b0;
+        if ((ENABLE_PMP != 0) && !debug_mode_q && (pmp_any_en || (priv_mode_q != 2'b11))) begin
+            ex_pmp_i_deny    = pmp_check_deny(ex_pc, 1'b1, 1'b0, 1'b0, priv_mode_q);
+            ex_pmp_d_r_deny  = pmp_check_deny(ex_eff_addr, 1'b0, 1'b0, 1'b1, priv_mode_q);
+            ex_pmp_d_w_deny  = pmp_check_deny(ex_eff_addr, 1'b0, 1'b1, 1'b0, priv_mode_q);
+            ex1_pmp_d_r_deny = pmp_check_deny(ex1_eff_addr, 1'b0, 1'b0, 1'b1, priv_mode_q);
+            ex1_pmp_d_w_deny = pmp_check_deny(ex1_eff_addr, 1'b0, 1'b1, 1'b0, priv_mode_q);
+        end
+    end
+
+    assign ex_pmp_d_deny  = (ex_is_store  && ex_pmp_d_w_deny)  || (ex_is_load  && ex_pmp_d_r_deny);
+    assign ex1_pmp_d_deny = (ex1_is_store && ex1_pmp_d_w_deny) || (ex1_is_load && ex1_pmp_d_r_deny);
+
+    // Sdtrig trigger matching (type=2 mcontrol, exact match)
+    assign trig_priv_en = (priv_mode_q == 2'b11 && tdata1_q[6]) ||
+                          (priv_mode_q == 2'b01 && tdata1_q[4]) ||
+                          (priv_mode_q == 2'b00 && tdata1_q[3]);
+    assign ex_trig_exec_hit  = (ENABLE_TRIG != 0) && !debug_mode_q && ex_valid && !ex_fetch_err &&
+                               (tdata1_q[31:28] == 4'd2) && trig_priv_en && tdata1_q[2] && (ex_pc == tdata2_q);
+    assign ex_trig_load_hit  = (ENABLE_TRIG != 0) && !debug_mode_q && ex_valid && !ex_fetch_err &&
+                               (tdata1_q[31:28] == 4'd2) && trig_priv_en && tdata1_q[0] && (ex_opcode == 7'b0000011) && (ex_eff_addr == tdata2_q);
+    assign ex_trig_store_hit = (ENABLE_TRIG != 0) && !debug_mode_q && ex_valid && !ex_fetch_err &&
+                               (tdata1_q[31:28] == 4'd2) && trig_priv_en && tdata1_q[1] && (ex_opcode == 7'b0100011) && (ex_eff_addr == tdata2_q);
+    assign ex_trig_hit       = ex_trig_exec_hit || ex_trig_load_hit || ex_trig_store_hit;
+    assign ex_trig_tval      = ex_trig_exec_hit ? ex_pc : ex_eff_addr;
+    assign ex_trig_to_dbg    = (ENABLE_DEBUG != 0) && ex_trig_hit && (tdata1_q[15:12] == 4'd1);
+    assign dbg_ebreak_to_dbg = (ENABLE_DEBUG != 0) && !debug_mode_q && ex_valid && !ex_fetch_err && ex_is_ebreak &&
+                               ((priv_mode_q == 2'b11 && dcsr_q[15]) ||
+                                (priv_mode_q == 2'b01 && dcsr_q[13]) ||
+                                (priv_mode_q == 2'b00 && dcsr_q[12]));
+    assign dbg_ex_enter      = (ENABLE_DEBUG != 0) && (ctrl_state == CTRL_RUN) && !debug_mode_q && !mem_hold_ex && !stall_ex &&
+                               !mem_trap_any && (ex_trig_to_dbg || dbg_ebreak_to_dbg);
+    assign dbg_halt_now      = (ENABLE_DEBUG != 0) && (ctrl_state == CTRL_RUN) && !debug_mode_q && !halted_q &&
+                               dbg_halt_req && !mem_valid && !ex_valid;
+    assign dbg_halted        = debug_mode_q;
+
+    // Debug abstract register access decoding
+    assign dbg_is_gpr   = (dbg_reg_addr[15:5] == 11'h080); // 0x1000..0x101F
+    assign dbg_is_csr   = (dbg_reg_addr[15:12] == 4'h0);   // 0x0000..0x0FFF
+    assign dbg_gpr_idx  = dbg_reg_addr[4:0];
+    assign dbg_csr_addr = dbg_reg_addr[11:0];
+
+    always_comb begin
+        dbg_csr_rdata = 32'd0;
+        case (dbg_csr_addr)
+            12'h300: dbg_csr_rdata = mstatus;
+            12'h301: dbg_csr_rdata = MISA_VAL;
+            12'h304: dbg_csr_rdata = mie;
+            12'h305: dbg_csr_rdata = mtvec;
+            12'h340: dbg_csr_rdata = mscratch;
+            12'h341: dbg_csr_rdata = mepc;
+            12'h342: dbg_csr_rdata = mcause;
+            12'h343: dbg_csr_rdata = mtval;
+            12'h344: dbg_csr_rdata = mip;
+            12'h3A0: if (ENABLE_PMP != 0) dbg_csr_rdata = {pmpcfg_q[3],  pmpcfg_q[2],  pmpcfg_q[1],  pmpcfg_q[0]};
+            12'h3A1: if (ENABLE_PMP != 0) dbg_csr_rdata = {pmpcfg_q[7],  pmpcfg_q[6],  pmpcfg_q[5],  pmpcfg_q[4]};
+            12'h3A2: if (ENABLE_PMP != 0) dbg_csr_rdata = {pmpcfg_q[11], pmpcfg_q[10], pmpcfg_q[9],  pmpcfg_q[8]};
+            12'h3A3: if (ENABLE_PMP != 0) dbg_csr_rdata = {pmpcfg_q[15], pmpcfg_q[14], pmpcfg_q[13], pmpcfg_q[12]};
+            12'h3B0, 12'h3B1, 12'h3B2, 12'h3B3,
+            12'h3B4, 12'h3B5, 12'h3B6, 12'h3B7,
+            12'h3B8, 12'h3B9, 12'h3BA, 12'h3BB,
+            12'h3BC, 12'h3BD, 12'h3BE, 12'h3BF:
+                if (ENABLE_PMP != 0) dbg_csr_rdata = pmpaddr_q[dbg_csr_addr[3:0]];
+            12'h7A0: dbg_csr_rdata = 32'd0;
+            12'h7A1: if (ENABLE_TRIG != 0) dbg_csr_rdata = tdata1_q;
+            12'h7A2: if (ENABLE_TRIG != 0) dbg_csr_rdata = tdata2_q;
+            12'h7A4: if (ENABLE_TRIG != 0) dbg_csr_rdata = 32'h0000_0004;
+            12'h7B0: dbg_csr_rdata = dcsr_q;
+            12'h7B1: dbg_csr_rdata = dpc_q;
+            12'h7B2: dbg_csr_rdata = dscratch0_q;
+            12'h7B3: dbg_csr_rdata = dscratch1_q;
+            12'hF14: dbg_csr_rdata = HART_ID;
+            default: dbg_csr_rdata = 32'd0;
+        endcase
+    end
+
+    assign dbg_reg_rdata = dbg_is_gpr ? ((dbg_gpr_idx == 5'd0) ? 32'd0 : regs[dbg_gpr_idx]) : dbg_csr_rdata;
+    assign dbg_reg_ready = debug_mode_q && dbg_reg_req;
 
     // CSR decode in EX0
     assign ex_csr_addr     = ex_instr[31:20];
@@ -769,6 +1046,23 @@ module birthday_core #(
             12'h342: ex_csr_rdata = mcause;
             12'h343: ex_csr_rdata = mtval;
             12'h344: ex_csr_rdata = mip;
+            12'h3A0: if (ENABLE_PMP != 0) ex_csr_rdata = {pmpcfg_q[3],  pmpcfg_q[2],  pmpcfg_q[1],  pmpcfg_q[0]};  else ex_csr_valid = 1'b0;
+            12'h3A1: if (ENABLE_PMP != 0) ex_csr_rdata = {pmpcfg_q[7],  pmpcfg_q[6],  pmpcfg_q[5],  pmpcfg_q[4]};  else ex_csr_valid = 1'b0;
+            12'h3A2: if (ENABLE_PMP != 0) ex_csr_rdata = {pmpcfg_q[11], pmpcfg_q[10], pmpcfg_q[9],  pmpcfg_q[8]};  else ex_csr_valid = 1'b0;
+            12'h3A3: if (ENABLE_PMP != 0) ex_csr_rdata = {pmpcfg_q[15], pmpcfg_q[14], pmpcfg_q[13], pmpcfg_q[12]}; else ex_csr_valid = 1'b0;
+            12'h3B0, 12'h3B1, 12'h3B2, 12'h3B3,
+            12'h3B4, 12'h3B5, 12'h3B6, 12'h3B7,
+            12'h3B8, 12'h3B9, 12'h3BA, 12'h3BB,
+            12'h3BC, 12'h3BD, 12'h3BE, 12'h3BF:
+                if (ENABLE_PMP != 0) ex_csr_rdata = pmpaddr_q[ex_csr_addr[3:0]]; else ex_csr_valid = 1'b0;
+            12'h7A0: if (ENABLE_TRIG != 0) ex_csr_rdata = 32'd0;         else ex_csr_valid = 1'b0;
+            12'h7A1: if (ENABLE_TRIG != 0) ex_csr_rdata = tdata1_q;      else ex_csr_valid = 1'b0;
+            12'h7A2: if (ENABLE_TRIG != 0) ex_csr_rdata = tdata2_q;      else ex_csr_valid = 1'b0;
+            12'h7A4: if (ENABLE_TRIG != 0) ex_csr_rdata = 32'h0000_0004; else ex_csr_valid = 1'b0;
+            12'h7B0: if ((ENABLE_DEBUG != 0) && debug_mode_q) ex_csr_rdata = dcsr_q;      else ex_csr_valid = 1'b0;
+            12'h7B1: if ((ENABLE_DEBUG != 0) && debug_mode_q) ex_csr_rdata = dpc_q;       else ex_csr_valid = 1'b0;
+            12'h7B2: if ((ENABLE_DEBUG != 0) && debug_mode_q) ex_csr_rdata = dscratch0_q; else ex_csr_valid = 1'b0;
+            12'h7B3: if ((ENABLE_DEBUG != 0) && debug_mode_q) ex_csr_rdata = dscratch1_q; else ex_csr_valid = 1'b0;
             12'hB00, 12'hC00: ex_csr_rdata = mcycle_lo;
             12'hB80, 12'hC80: ex_csr_rdata = mcycle_hi;
             12'hB02, 12'hC02: ex_csr_rdata = minstret_lo;
@@ -867,6 +1161,14 @@ module birthday_core #(
                 ex_trap   = 1'b1;
                 ex_mcause = ((ENABLE_SUPERVISOR != 0) && ex_fetch_pf) ? 32'd12 : 32'd1;
                 ex_mtval  = ex_pc;
+            end else if ((ENABLE_PMP != 0) && ex_pmp_i_deny) begin
+                ex_trap   = 1'b1;
+                ex_mcause = 32'd1; // Instruction access fault (PMP)
+                ex_mtval  = ex_pc;
+            end else if ((ENABLE_TRIG != 0) && ex_trig_exec_hit && !ex_trig_to_dbg) begin
+                ex_trap   = 1'b1;
+                ex_mcause = 32'd3; // Breakpoint (Sdtrig execute trigger)
+                ex_mtval  = ex_pc;
             end else begin
                 case (ex_opcode)
                     7'b0110111, 7'b0010111, 7'b0010011: begin
@@ -911,9 +1213,9 @@ module birthday_core #(
                     7'b0000011: begin
                         case (ex_funct3)
                             3'b000, 3'b100: begin ex_is_load = 1'b1; ex_rf_we = 1'b1; end
-                            3'b001, 3'b101: if (!ex_eff_half_ok) begin ex_trap = 1'b1; ex_mcause = 32'd4; ex_mtval = ex_eff_addr; end
+                            3'b001, 3'b101: if (!ex_eff_half_ok && (ENABLE_MISALIGNED_DATA == 0)) begin ex_trap = 1'b1; ex_mcause = 32'd4; ex_mtval = ex_eff_addr; end
                                             else begin ex_is_load = 1'b1; ex_rf_we = 1'b1; end
-                            3'b010:         if (!ex_eff_word_ok) begin ex_trap = 1'b1; ex_mcause = 32'd4; ex_mtval = ex_eff_addr; end
+                            3'b010:         if (!ex_eff_word_ok && (ENABLE_MISALIGNED_DATA == 0)) begin ex_trap = 1'b1; ex_mcause = 32'd4; ex_mtval = ex_eff_addr; end
                                             else begin ex_is_load = 1'b1; ex_rf_we = 1'b1; end
                             default:        begin ex_trap = 1'b1; ex_mcause = 32'd2; ex_mtval = ex_instr; end
                         endcase
@@ -921,10 +1223,18 @@ module birthday_core #(
                     7'b0100011: begin
                         case (ex_funct3)
                             3'b000: begin ex_is_store = 1'b1; ex_mem_wstrb = 4'b0001 << ex_eff_off; end
-                            3'b001: if (!ex_eff_half_ok) begin ex_trap = 1'b1; ex_mcause = 32'd6; ex_mtval = ex_eff_addr; end
-                                    else begin ex_is_store = 1'b1; ex_mem_wstrb = 4'b0011 << {ex_eff_off1, 1'b0}; end
-                            3'b010: if (!ex_eff_word_ok) begin ex_trap = 1'b1; ex_mcause = 32'd6; ex_mtval = ex_eff_addr; end
-                                    else begin ex_is_store = 1'b1; ex_mem_wstrb = 4'b1111; end
+                            3'b001: if (!ex_eff_half_ok && (ENABLE_MISALIGNED_DATA == 0)) begin ex_trap = 1'b1; ex_mcause = 32'd6; ex_mtval = ex_eff_addr; end
+                                    else begin
+                                        ex_is_store = 1'b1;
+                                        ex_mem_wstrb = (ex_is_ma_cross && ma_state == MA_BEAT2_SEND) ? ex_ma_wstrb64[7:4] : ex_ma_wstrb64[3:0];
+                                        ex_mem_wdata = (ex_is_ma_cross && ma_state == MA_BEAT2_SEND) ? ex_ma_wdata64[63:32] : ex_ma_wdata64[31:0];
+                                    end
+                            3'b010: if (!ex_eff_word_ok && (ENABLE_MISALIGNED_DATA == 0)) begin ex_trap = 1'b1; ex_mcause = 32'd6; ex_mtval = ex_eff_addr; end
+                                    else begin
+                                        ex_is_store = 1'b1;
+                                        ex_mem_wstrb = (ex_is_ma_cross && ma_state == MA_BEAT2_SEND) ? ex_ma_wstrb64[7:4] : ex_ma_wstrb64[3:0];
+                                        ex_mem_wdata = (ex_is_ma_cross && ma_state == MA_BEAT2_SEND) ? ex_ma_wdata64[63:32] : ex_ma_wdata64[31:0];
+                                    end
                             default: begin ex_trap = 1'b1; ex_mcause = 32'd2; ex_mtval = ex_instr; end
                         endcase
                     end
@@ -975,6 +1285,16 @@ module birthday_core #(
                     end
                     default: begin ex_trap = 1'b1; ex_mcause = 32'd2; ex_mtval = ex_instr; end
                 endcase
+                if (!ex_trap && (ENABLE_TRIG != 0) && (ex_trig_load_hit || ex_trig_store_hit) && !ex_trig_to_dbg) begin
+                    ex_trap   = 1'b1;
+                    ex_mcause = 32'd3; // Breakpoint (Sdtrig load/store trigger)
+                    ex_mtval  = ex_eff_addr;
+                end else if (!ex_trap && (ENABLE_PMP != 0) &&
+                             ((ex_is_store && ex_pmp_d_w_deny) || (ex_is_load && ex_pmp_d_r_deny))) begin
+                    ex_trap   = 1'b1;
+                    ex_mcause = ex_is_store ? 32'd7 : 32'd5; // Store/Load access fault (PMP)
+                    ex_mtval  = ex_eff_addr;
+                end
                 if (!ex_trap && !ex_is_ctrl_cf && !ex_redirect && ex_pred_taken) begin
                     ex_redirect = 1'b1;
                     ex_next_pc  = ex_pc_plus4;
@@ -994,15 +1314,16 @@ module birthday_core #(
     assign mem_lb_zext = {24'b0, mem_load_shifted[7:0]};
     assign mem_lh_zext = {16'b0, mem_load_shifted[15:0]};
 
+    assign mem_ma_shifted64 = {d_resp_rdata, mem_ma_lo_q} >> ({mem_offset, 3'b000});
     always_comb begin
         mem_load_val        = 32'b0;
         mem_load_funct3_bad = 1'b0;
         case (mem_funct3)
             3'b000: mem_load_val = mem_lb_sext;
-            3'b001: mem_load_val = mem_lh_sext;
-            3'b010: mem_load_val = d_resp_rdata;
+            3'b001: mem_load_val = mem_is_ma_cross_q ? {{16{mem_ma_shifted64[15]}}, mem_ma_shifted64[15:0]} : mem_lh_sext;
+            3'b010: mem_load_val = mem_is_ma_cross_q ? mem_ma_shifted64[31:0] : d_resp_rdata;
             3'b100: mem_load_val = mem_lb_zext;
-            3'b101: mem_load_val = mem_lh_zext;
+            3'b101: mem_load_val = mem_is_ma_cross_q ? {16'b0, mem_ma_shifted64[15:0]} : mem_lh_zext;
             default: mem_load_funct3_bad = 1'b1;
         endcase
     end
@@ -1045,14 +1366,15 @@ module birthday_core #(
     assign mem1_fast_issue_en = !halted_q && mem1_replay_now && !mem1_trap;
     assign stall_mem          = mem_valid && mem_is_mem && (mem_replay_req_q || !d_resp_valid);
     assign mem_hold_ex        = stall_mem || mem1_replay_now;
-    assign d_issue_en         = (ctrl_state == CTRL_RUN) && !halted_q && ex_valid && ex_is_mem && !ex_trap &&
-                                !mem_hold_ex && !trap_commit && (amo_state != AMO_RD_WAIT) && (amo_state != AMO_ERR);
-    assign ex_d_req_valid2    = d_issue_en && ex1_valid && ex1_is_mem && !ex1_trap &&
-                                !ex_is_amo_rmw && !ex_is_lr && !ex_is_sc &&
-                                (ex_eff_addr[31:28] == 4'h0) && (ex1_eff_addr[31:28] == 4'h0) &&
+    assign d_issue_en         = (ctrl_state == CTRL_RUN) && !halted_q && !debug_mode_q && !dbg_ex_enter && ex_valid && ex_is_mem && !ex_trap &&
+                                !mem_hold_ex && !trap_commit && (amo_state != AMO_RD_WAIT) && (amo_state != AMO_ERR) &&
+                                (ma_state != MA_BEAT1_WAIT);
+    assign ex_d_req_valid2    = d_issue_en && ex1_valid && ex1_is_mem && !ex1_trap && !ex1_pmp_d_deny &&
+                                !ex_is_amo_rmw && !ex_is_lr && !ex_is_sc && !ex_is_ma_ld && !ex_is_ma_st &&
+                                (ex_eff_addr[31:20] == 12'h000) && (ex1_eff_addr[31:20] == 12'h000) &&
                                 ((!ex_is_store && !ex1_is_store) || (ex_eff_addr[2] != ex1_eff_addr[2]));
     assign d_issue_stall      = d_issue_en && !d_req_ready;
-    assign stall_ex           = ex_md_busy || ex_amo_busy || d_issue_stall;
+    assign stall_ex           = ex_md_busy || ex_amo_busy || ex_ma_busy || d_issue_stall;
     assign load_use_stall     = id_valid &&
                                 ((ex_valid && (ex_is_load || ex_is_sc) && (ex_rd != 5'd0) &&
                                   ((id_uses_rs1 && (id_rs1_idx == ex_rd)) ||
@@ -1062,23 +1384,25 @@ module birthday_core #(
                                    (id_uses_rs2 && (id_rs2_idx == ex1_rd)))));
     assign serial_drain_stall = id_valid && id_is_serial && (ex_valid || ex1_valid || mem_valid || mem1_valid || wb_valid || wb1_valid);
 
-    assign stall_id = halted_q || (ctrl_state != CTRL_RUN) || mem_hold_ex || stall_ex || load_use_stall || serial_drain_stall;
-    assign stall_if = if_req_poison_q || irq_take ||
+    assign stall_id = halted_q || debug_mode_q || dbg_ex_enter || dbg_halt_req || (ctrl_state != CTRL_RUN) || mem_hold_ex || stall_ex || load_use_stall || serial_drain_stall;
+    assign stall_if = debug_mode_q || dbg_halt_req || if_req_poison_q || irq_take ||
                       (ibuf_cnt >= 3'd3) ||
                       ((ibuf_cnt == 3'd2) && if_outstanding);
 
     assign trap_commit     = (ctrl_state == CTRL_RUN) && mem_trap_any;
-    assign ex_redirect_now = (ctrl_state == CTRL_RUN) && !trap_commit && !mem_hold_ex && !stall_ex && ex_valid && ex_redirect;
-    assign flush_if_pipe   = trap_commit || ex_redirect_now ||
+    assign ex_redirect_now = (ctrl_state == CTRL_RUN) && !trap_commit && !dbg_ex_enter && !mem_hold_ex && !stall_ex && ex_valid && ex_redirect;
+    assign flush_if_pipe   = trap_commit || dbg_ex_enter || ex_redirect_now ||
                              ((ctrl_state == CTRL_RUN) && irq_take && !ex_md_busy && !ex_amo_busy && !d_issue_stall && !mem_hold_ex && !mem_trap_any);
-    assign any_redirect    = trap_commit || ex_redirect_now;
+    assign any_redirect    = trap_commit || dbg_ex_enter || ex_redirect_now;
 
-    assign i_req_valid = (ctrl_state == CTRL_RUN) && !halted_q && !stall_if;
+    assign i_req_valid = (ctrl_state == CTRL_RUN) && !halted_q && !debug_mode_q && !stall_if;
     assign if_issue    = i_req_valid && i_req_ready;
 
     assign d_req_valid  = replay_d_issue_en || mem1_fast_issue_en || d_issue_en;
     assign d_req_write  = replay_d_issue_en ? mem_is_store : (mem1_fast_issue_en ? mem1_is_store : ex_is_store);
-    assign d_req_addr   = replay_d_issue_en ? mem_addr     : (mem1_fast_issue_en ? mem1_addr     : ex_eff_addr);
+    assign d_req_addr   = replay_d_issue_en ? mem_addr     : (mem1_fast_issue_en ? mem1_addr     :
+                          ((ex_is_ma_cross && ma_state == MA_BEAT2_SEND) ? ({ex_eff_addr[31:2], 2'b00} + 32'd4) :
+                           ((ex_is_ma_ld || ex_is_ma_st) ? {ex_eff_addr[31:2], 2'b00} : ex_eff_addr)));
     assign d_req_wdata  = replay_d_issue_en ? mem_wdata    : (mem1_fast_issue_en ? mem1_wdata    : ex_mem_wdata);
     assign d_req_wstrb  = replay_d_issue_en ? mem_wstrb    : (mem1_fast_issue_en ? mem1_wstrb    : ex_mem_wstrb);
     assign d_req_bypass = (replay_d_issue_en || mem1_fast_issue_en) ? 1'b0 : ex_mem_bypass;
@@ -1134,6 +1458,10 @@ module birthday_core #(
             ctrl_state      <= CTRL_RUN;
             amo_state       <= AMO_IDLE;
             amo_old_q       <= 32'd0;
+            ma_state        <= MA_IDLE;
+            ma_lo_q         <= 32'd0;
+            mem_is_ma_cross_q <= 1'b0;
+            mem_ma_lo_q     <= 32'd0;
             halted_q        <= 1'b0;
             trap            <= 1'b0;
             mstatus         <= 32'd0;
@@ -1152,6 +1480,18 @@ module birthday_core #(
             mepc            <= 32'd0;
             mcause          <= 32'd0;
             mtval           <= 32'd0;
+            for (pmp_i = 0; pmp_i < 16; pmp_i = pmp_i + 1) begin
+                pmpcfg_q[pmp_i]  <= 8'd0;
+                pmpaddr_q[pmp_i] <= 32'd0;
+            end
+            tdata1_q        <= 32'h2000_0000; // type=2 (mcontrol), disabled
+            tdata2_q        <= 32'd0;
+            dcsr_q          <= 32'h4000_0003; // xdebugver=4, prv=M
+            dpc_q           <= 32'd0;
+            dscratch0_q     <= 32'd0;
+            dscratch1_q     <= 32'd0;
+            debug_mode_q    <= 1'b0;
+            dbg_step_pending_q <= 1'b0;
             mcycle_cnt      <= 64'd0;
             minstret_cnt    <= 64'd0;
             next_pc_q       <= 32'd0;
@@ -1272,6 +1612,51 @@ module birthday_core #(
             wb1_rd          <= 5'd0;
             wb1_wdata       <= 32'd0;
             for (n = 0; n < 32; n = n + 1) regs[n] <= 32'd0;
+        end else if (debug_mode_q) begin
+            // In Debug Mode: core pipeline frozen; handle abstract GPR/CSR access & resume
+            regs[0] <= 32'd0;
+            wb_valid <= 1'b0; wb_rf_we <= 1'b0;
+            wb1_valid <= 1'b0; wb1_rf_we <= 1'b0;
+            if (if_outstanding && i_resp_valid) begin
+                if_outstanding <= 1'b0;
+                if_req_poison_q <= 1'b0;
+            end
+            if (dbg_reg_req && dbg_reg_write) begin
+                if (dbg_is_gpr) begin
+                    if (dbg_gpr_idx != 5'd0) regs[dbg_gpr_idx] <= dbg_reg_wdata;
+                end else if (dbg_is_csr) begin
+                    case (dbg_csr_addr)
+                        12'h300: mstatus     <= dbg_reg_wdata & MSTATUS_MASK;
+                        12'h304: mie         <= dbg_reg_wdata & MIE_MASK;
+                        12'h305: mtvec       <= {dbg_reg_wdata[31:2], 2'b00};
+                        12'h340: mscratch    <= dbg_reg_wdata;
+                        12'h341: mepc        <= {dbg_reg_wdata[31:2], 2'b00};
+                        12'h342: mcause      <= dbg_reg_wdata;
+                        12'h343: mtval       <= dbg_reg_wdata;
+                        12'h7A1: if (ENABLE_TRIG != 0) tdata1_q <= {4'd2, dbg_reg_wdata[27], 11'd0, dbg_reg_wdata[15:12], 1'b0, 4'd0, dbg_reg_wdata[6], 1'b0, dbg_reg_wdata[4:0]};
+                        12'h7A2: if (ENABLE_TRIG != 0) tdata2_q <= dbg_reg_wdata;
+                        12'h7B0: dcsr_q      <= {4'd4, 12'd0, dbg_reg_wdata[15], 1'b0, dbg_reg_wdata[13:12], 3'd0, dcsr_q[8:6], 3'd0, dbg_reg_wdata[2], dbg_reg_wdata[1:0]};
+                        12'h7B1: dpc_q       <= {dbg_reg_wdata[31:2], 2'b00};
+                        12'h7B2: dscratch0_q <= dbg_reg_wdata;
+                        12'h7B3: dscratch1_q <= dbg_reg_wdata;
+                        default: ;
+                    endcase
+                end
+            end
+            if (dbg_resume_req) begin
+                debug_mode_q       <= 1'b0;
+                dbg_step_pending_q <= dcsr_q[2];
+                priv_mode_q        <= (ENABLE_SUPERVISOR != 0) ? dcsr_q[1:0] : 2'b11;
+                if_pc              <= dpc_q;
+                ibuf_cnt           <= 3'd0;
+                ib_rd_ptr          <= 2'd0;
+                ib_wr_ptr          <= 2'd0;
+                ex_valid           <= 1'b0;
+                ex1_valid          <= 1'b0;
+                mem_valid          <= 1'b0;
+                mem1_valid         <= 1'b0;
+                ctrl_state         <= CTRL_RUN;
+            end
         end else if (!halted_q) begin
             regs[0] <= 32'd0;
             if (!ex_wr_mcycle)
@@ -1294,6 +1679,12 @@ module birthday_core #(
                     AMO_WR_SEND: if (!mem_hold_ex && !d_issue_stall) amo_state <= AMO_IDLE;
                     AMO_ERR:     if (!mem_hold_ex) amo_state <= AMO_IDLE;
                     default:     amo_state <= AMO_IDLE;
+                endcase
+                case (ma_state)
+                    MA_IDLE:       if (ex_valid && ex_is_ma_cross && !ex_trap && d_issue_en && d_req_ready) ma_state <= MA_BEAT1_WAIT;
+                    MA_BEAT1_WAIT: if (d_resp_valid) begin if (ex_is_ma_ld) ma_lo_q <= d_resp_rdata; ma_state <= MA_BEAT2_SEND; end
+                    MA_BEAT2_SEND: if (!mem_hold_ex && !d_issue_stall) ma_state <= MA_IDLE;
+                    default:       ma_state <= MA_IDLE;
                 endcase
             end
 
@@ -1504,6 +1895,34 @@ module birthday_core #(
                     end
 
                     if (!trap_commit) begin
+                        // Debug halt / trigger / ebreak / single-step entry
+                        if (dbg_halt_now) begin
+                            debug_mode_q       <= 1'b1;
+                            dbg_step_pending_q <= 1'b0;
+                            dpc_q              <= mem_valid ? mem_next_pc : (ex_valid ? ex_pc : next_pc_q);
+                            dcsr_q[8:6]        <= 3'd3; // haltreq
+                            dcsr_q[1:0]        <= priv_mode_q;
+                            ibuf_cnt <= 3'd0; ib_rd_ptr <= 2'd0; ib_wr_ptr <= 2'd0;
+                            if (if_issue || (if_outstanding && !i_resp_valid)) if_req_poison_q <= 1'b1;
+                        end else if (dbg_ex_enter) begin
+                            debug_mode_q       <= 1'b1;
+                            dbg_step_pending_q <= 1'b0;
+                            dpc_q              <= ex_pc;
+                            dcsr_q[8:6]        <= ex_trig_to_dbg ? 3'd2 : 3'd1; // trigger=2, ebreak=1
+                            dcsr_q[1:0]        <= priv_mode_q;
+                            ex_valid <= 1'b0; ex1_valid <= 1'b0;
+                            ibuf_cnt <= 3'd0; ib_rd_ptr <= 2'd0; ib_wr_ptr <= 2'd0;
+                            if (if_issue || (if_outstanding && !i_resp_valid)) if_req_poison_q <= 1'b1;
+                        end else if (dbg_step_pending_q && mem_valid && !stall_mem && mem_commit_ok && !mem1_replay_now) begin
+                            debug_mode_q       <= 1'b1;
+                            dbg_step_pending_q <= 1'b0;
+                            dpc_q              <= (mem1_valid && !mem1_swapped) ? mem1_next_pc : mem_next_pc;
+                            dcsr_q[8:6]        <= 3'd4; // step
+                            dcsr_q[1:0]        <= priv_mode_q;
+                            ex_valid <= 1'b0; ex1_valid <= 1'b0;
+                            ibuf_cnt <= 3'd0; ib_rd_ptr <= 2'd0; ib_wr_ptr <= 2'd0;
+                            if (if_issue || (if_outstanding && !i_resp_valid)) if_req_poison_q <= 1'b1;
+                        end
                         // Fast-path for mid-MULDIV interrupt (guarded by !mem_valid && !ex1_valid)
                         if (ex_valid && ex_is_m_op && (md_done || md_done_q) && !mem_valid && !ex1_valid && !mem_hold_ex && irq_take) begin
                             if (ex_rd != 5'd0) regs[ex_rd] <= md_done ? md_y : md_y_q;
@@ -1539,6 +1958,50 @@ module birthday_core #(
                                             12'h341: mepc     <= {ex_csr_wval[31:2], 2'b00};
                                             12'h342: mcause   <= ex_csr_wval;
                                             12'h343: mtval    <= ex_csr_wval;
+                                            12'h3A0: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[0][7]) pmpcfg_q[0] <= {ex_csr_wval[7],  2'b00, ex_csr_wval[4:0]};
+                                                if (!pmpcfg_q[1][7]) pmpcfg_q[1] <= {ex_csr_wval[15], 2'b00, ex_csr_wval[12:8]};
+                                                if (!pmpcfg_q[2][7]) pmpcfg_q[2] <= {ex_csr_wval[23], 2'b00, ex_csr_wval[20:16]};
+                                                if (!pmpcfg_q[3][7]) pmpcfg_q[3] <= {ex_csr_wval[31], 2'b00, ex_csr_wval[28:24]};
+                                            end
+                                            12'h3A1: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[4][7]) pmpcfg_q[4] <= {ex_csr_wval[7],  2'b00, ex_csr_wval[4:0]};
+                                                if (!pmpcfg_q[5][7]) pmpcfg_q[5] <= {ex_csr_wval[15], 2'b00, ex_csr_wval[12:8]};
+                                                if (!pmpcfg_q[6][7]) pmpcfg_q[6] <= {ex_csr_wval[23], 2'b00, ex_csr_wval[20:16]};
+                                                if (!pmpcfg_q[7][7]) pmpcfg_q[7] <= {ex_csr_wval[31], 2'b00, ex_csr_wval[28:24]};
+                                            end
+                                            12'h3A2: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[8][7])  pmpcfg_q[8]  <= {ex_csr_wval[7],  2'b00, ex_csr_wval[4:0]};
+                                                if (!pmpcfg_q[9][7])  pmpcfg_q[9]  <= {ex_csr_wval[15], 2'b00, ex_csr_wval[12:8]};
+                                                if (!pmpcfg_q[10][7]) pmpcfg_q[10] <= {ex_csr_wval[23], 2'b00, ex_csr_wval[20:16]};
+                                                if (!pmpcfg_q[11][7]) pmpcfg_q[11] <= {ex_csr_wval[31], 2'b00, ex_csr_wval[28:24]};
+                                            end
+                                            12'h3A3: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[12][7]) pmpcfg_q[12] <= {ex_csr_wval[7],  2'b00, ex_csr_wval[4:0]};
+                                                if (!pmpcfg_q[13][7]) pmpcfg_q[13] <= {ex_csr_wval[15], 2'b00, ex_csr_wval[12:8]};
+                                                if (!pmpcfg_q[14][7]) pmpcfg_q[14] <= {ex_csr_wval[23], 2'b00, ex_csr_wval[20:16]};
+                                                if (!pmpcfg_q[15][7]) pmpcfg_q[15] <= {ex_csr_wval[31], 2'b00, ex_csr_wval[28:24]};
+                                            end
+                                            12'h3B0, 12'h3B1, 12'h3B2, 12'h3B3,
+                                            12'h3B4, 12'h3B5, 12'h3B6, 12'h3B7,
+                                            12'h3B8, 12'h3B9, 12'h3BA, 12'h3BB,
+                                            12'h3BC, 12'h3BD, 12'h3BE, 12'h3BF: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[ex_csr_addr[3:0]][7] &&
+                                                    !((ex_csr_addr[3:0] < 4'd15) &&
+                                                      pmpcfg_q[ex_csr_addr[3:0] + 4'd1][7] &&
+                                                      (pmpcfg_q[ex_csr_addr[3:0] + 4'd1][4:3] == 2'b01)))
+                                                    pmpaddr_q[ex_csr_addr[3:0]] <= ex_csr_wval;
+                                            end
+                                            12'h7A1: if (ENABLE_TRIG != 0) begin
+                                                if (!tdata1_q[27] || debug_mode_q)
+                                                    tdata1_q <= {4'd2, (debug_mode_q ? ex_csr_wval[27] : 1'b0), 11'd0,
+                                                                 ((ENABLE_DEBUG != 0 && debug_mode_q) ? ex_csr_wval[15:12] : 4'd0),
+                                                                 1'b0, 4'd0, ex_csr_wval[6], 1'b0, ex_csr_wval[4:0]};
+                                            end
+                                            12'h7A2: if (ENABLE_TRIG != 0) begin
+                                                if (!tdata1_q[27] || debug_mode_q)
+                                                    tdata2_q <= ex_csr_wval;
+                                            end
                                             12'hB00: mcycle_cnt[31:0]  <= ex_csr_wval;
                                             12'hB80: mcycle_cnt[63:32] <= ex_csr_wval;
                                             default: ;
@@ -1559,13 +2022,17 @@ module birthday_core #(
                                     mem_wdata <= ex_mem_wdata; mem_wstrb <= ex_mem_wstrb;
                                     mem_mcause <= ex_mcause; mem_mtval <= ex_mtval; mem_next_pc <= ex_next_pc; mem_csr_wval <= ex_csr_wval;
                                     mem_rd <= ex_rd; mem_funct3 <= ex_funct3; mem_offset <= ex_eff_addr[1:0];
+                                    mem_is_ma_cross_q <= ex_is_ma_cross && ex_is_ma_ld;
+                                    mem_ma_lo_q       <= ma_lo_q;
                                     if (ex1_valid && (ex1_swapped || (!ex_trap && !ex_redirect))) begin
                                         mem1_valid <= 1'b1; mem1_swapped <= ex1_swapped;
-                                        mem1_is_mem <= ex1_is_mem; mem1_is_store <= ex1_is_store; mem1_trap <= ex1_trap;
-                                        mem1_rf_we <= !ex1_is_store && !ex1_trap && (ex1_rd != 5'd0); mem1_rd <= ex1_rd;
+                                        mem1_is_mem <= ex1_is_mem; mem1_is_store <= ex1_is_store;
+                                        mem1_trap <= ex1_trap || ((ENABLE_PMP != 0) && ex1_is_mem && ex1_pmp_d_deny);
+                                        mem1_rf_we <= !ex1_is_store && !ex1_trap && !((ENABLE_PMP != 0) && ex1_is_mem && ex1_pmp_d_deny) && (ex1_rd != 5'd0); mem1_rd <= ex1_rd;
                                         mem1_funct3 <= ex1_funct3; mem1_offset <= ex1_eff_off; mem1_wstrb <= ex1_mem_wstrb;
                                         mem1_pc <= ex1_pc; mem1_addr <= ex1_eff_addr; mem1_wdata <= ex1_mem_wdata;
-                                        mem1_mcause <= ex1_mcause; mem1_mtval <= ex1_mtval;
+                                        mem1_mcause <= ex1_trap ? ex1_mcause : (ex1_is_store ? 32'd7 : 32'd5);
+                                        mem1_mtval <= ex1_trap ? ex1_mtval : ex1_eff_addr;
                                         mem1_alu_res <= ex1_alu_y; mem1_next_pc <= ex1_pc + 32'd4;
                                     end else begin
                                         mem1_valid <= 1'b0; mem1_swapped <= 1'b0; mem1_is_mem <= 1'b0;
@@ -1597,6 +2064,50 @@ module birthday_core #(
                                             12'h341: mepc     <= {ex_csr_wval[31:2], 2'b00};
                                             12'h342: mcause   <= ex_csr_wval;
                                             12'h343: mtval    <= ex_csr_wval;
+                                            12'h3A0: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[0][7]) pmpcfg_q[0] <= {ex_csr_wval[7],  2'b00, ex_csr_wval[4:0]};
+                                                if (!pmpcfg_q[1][7]) pmpcfg_q[1] <= {ex_csr_wval[15], 2'b00, ex_csr_wval[12:8]};
+                                                if (!pmpcfg_q[2][7]) pmpcfg_q[2] <= {ex_csr_wval[23], 2'b00, ex_csr_wval[20:16]};
+                                                if (!pmpcfg_q[3][7]) pmpcfg_q[3] <= {ex_csr_wval[31], 2'b00, ex_csr_wval[28:24]};
+                                            end
+                                            12'h3A1: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[4][7]) pmpcfg_q[4] <= {ex_csr_wval[7],  2'b00, ex_csr_wval[4:0]};
+                                                if (!pmpcfg_q[5][7]) pmpcfg_q[5] <= {ex_csr_wval[15], 2'b00, ex_csr_wval[12:8]};
+                                                if (!pmpcfg_q[6][7]) pmpcfg_q[6] <= {ex_csr_wval[23], 2'b00, ex_csr_wval[20:16]};
+                                                if (!pmpcfg_q[7][7]) pmpcfg_q[7] <= {ex_csr_wval[31], 2'b00, ex_csr_wval[28:24]};
+                                            end
+                                            12'h3A2: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[8][7])  pmpcfg_q[8]  <= {ex_csr_wval[7],  2'b00, ex_csr_wval[4:0]};
+                                                if (!pmpcfg_q[9][7])  pmpcfg_q[9]  <= {ex_csr_wval[15], 2'b00, ex_csr_wval[12:8]};
+                                                if (!pmpcfg_q[10][7]) pmpcfg_q[10] <= {ex_csr_wval[23], 2'b00, ex_csr_wval[20:16]};
+                                                if (!pmpcfg_q[11][7]) pmpcfg_q[11] <= {ex_csr_wval[31], 2'b00, ex_csr_wval[28:24]};
+                                            end
+                                            12'h3A3: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[12][7]) pmpcfg_q[12] <= {ex_csr_wval[7],  2'b00, ex_csr_wval[4:0]};
+                                                if (!pmpcfg_q[13][7]) pmpcfg_q[13] <= {ex_csr_wval[15], 2'b00, ex_csr_wval[12:8]};
+                                                if (!pmpcfg_q[14][7]) pmpcfg_q[14] <= {ex_csr_wval[23], 2'b00, ex_csr_wval[20:16]};
+                                                if (!pmpcfg_q[15][7]) pmpcfg_q[15] <= {ex_csr_wval[31], 2'b00, ex_csr_wval[28:24]};
+                                            end
+                                            12'h3B0, 12'h3B1, 12'h3B2, 12'h3B3,
+                                            12'h3B4, 12'h3B5, 12'h3B6, 12'h3B7,
+                                            12'h3B8, 12'h3B9, 12'h3BA, 12'h3BB,
+                                            12'h3BC, 12'h3BD, 12'h3BE, 12'h3BF: if (ENABLE_PMP != 0) begin
+                                                if (!pmpcfg_q[ex_csr_addr[3:0]][7] &&
+                                                    !((ex_csr_addr[3:0] < 4'd15) &&
+                                                      pmpcfg_q[ex_csr_addr[3:0] + 4'd1][7] &&
+                                                      (pmpcfg_q[ex_csr_addr[3:0] + 4'd1][4:3] == 2'b01)))
+                                                    pmpaddr_q[ex_csr_addr[3:0]] <= ex_csr_wval;
+                                            end
+                                            12'h7A1: if (ENABLE_TRIG != 0) begin
+                                                if (!tdata1_q[27] || debug_mode_q)
+                                                    tdata1_q <= {4'd2, (debug_mode_q ? ex_csr_wval[27] : 1'b0), 11'd0,
+                                                                 ((ENABLE_DEBUG != 0 && debug_mode_q) ? ex_csr_wval[15:12] : 4'd0),
+                                                                 1'b0, 4'd0, ex_csr_wval[6], 1'b0, ex_csr_wval[4:0]};
+                                            end
+                                            12'h7A2: if (ENABLE_TRIG != 0) begin
+                                                if (!tdata1_q[27] || debug_mode_q)
+                                                    tdata2_q <= ex_csr_wval;
+                                            end
                                             12'hB00: mcycle_cnt[31:0]  <= ex_csr_wval;
                                             12'hB80: mcycle_cnt[63:32] <= ex_csr_wval;
                                             default: ;
@@ -1650,13 +2161,17 @@ module birthday_core #(
                                     mem_wdata <= ex_mem_wdata; mem_wstrb <= ex_mem_wstrb;
                                     mem_mcause <= ex_mcause; mem_mtval <= ex_mtval; mem_next_pc <= ex_next_pc; mem_csr_wval <= ex_csr_wval;
                                     mem_rd <= ex_rd; mem_funct3 <= ex_funct3; mem_offset <= ex_eff_addr[1:0];
+                                    mem_is_ma_cross_q <= ex_is_ma_cross && ex_is_ma_ld;
+                                    mem_ma_lo_q       <= ma_lo_q;
                                     if (ex1_valid && (ex1_swapped || (!ex_trap && !ex_redirect))) begin
                                         mem1_valid <= 1'b1; mem1_swapped <= ex1_swapped;
-                                        mem1_is_mem <= ex1_is_mem; mem1_is_store <= ex1_is_store; mem1_trap <= ex1_trap;
-                                        mem1_rf_we <= !ex1_is_store && !ex1_trap && (ex1_rd != 5'd0); mem1_rd <= ex1_rd;
+                                        mem1_is_mem <= ex1_is_mem; mem1_is_store <= ex1_is_store;
+                                        mem1_trap <= ex1_trap || ((ENABLE_PMP != 0) && ex1_is_mem && ex1_pmp_d_deny);
+                                        mem1_rf_we <= !ex1_is_store && !ex1_trap && !((ENABLE_PMP != 0) && ex1_is_mem && ex1_pmp_d_deny) && (ex1_rd != 5'd0); mem1_rd <= ex1_rd;
                                         mem1_funct3 <= ex1_funct3; mem1_offset <= ex1_eff_off; mem1_wstrb <= ex1_mem_wstrb;
                                         mem1_pc <= ex1_pc; mem1_addr <= ex1_eff_addr; mem1_wdata <= ex1_mem_wdata;
-                                        mem1_mcause <= ex1_mcause; mem1_mtval <= ex1_mtval;
+                                        mem1_mcause <= ex1_trap ? ex1_mcause : (ex1_is_store ? 32'd7 : 32'd5);
+                                        mem1_mtval <= ex1_trap ? ex1_mtval : ex1_eff_addr;
                                         mem1_alu_res <= ex1_alu_y; mem1_next_pc <= ex1_pc + 32'd4;
                                     end else begin
                                         mem1_valid <= 1'b0; mem1_swapped <= 1'b0; mem1_is_mem <= 1'b0;
@@ -1670,7 +2185,7 @@ module birthday_core #(
                                     ex_valid <= 1'b0; ex1_valid <= 1'b0;
                                     ibuf_cnt <= 3'd0; ib_rd_ptr <= 2'd0; ib_wr_ptr <= 2'd0;
                                     if (if_issue || (if_outstanding && !i_resp_valid)) if_req_poison_q <= 1'b1;
-                                end else if (load_use_stall || serial_drain_stall) begin
+                                end else if (load_use_stall || serial_drain_stall || dbg_halt_req) begin
                                     ex_valid <= 1'b0; ex1_valid <= 1'b0;
                                 end else begin
                                     ex_ghr_q <= ghr_q;

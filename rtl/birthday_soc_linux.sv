@@ -125,6 +125,9 @@ module birthday_soc_linux #(
         .irq_timer(timer_irq),
         .irq_soft(msip_q),
         .irq_ext(plic_irq[0]),
+        .dbg_halt_req(1'b0), .dbg_resume_req(1'b0), .dbg_halted(),
+        .dbg_reg_req(1'b0), .dbg_reg_write(1'b0), .dbg_reg_addr(16'd0),
+        .dbg_reg_wdata(32'd0), .dbg_reg_rdata(), .dbg_reg_ready(),
         .pc_debug(pc_debug),
         .trap(trap)
     );

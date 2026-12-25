@@ -41,7 +41,8 @@
 //          A: STX  [rs1 + rd], rs2  (per-lane global scatter store)
 //   0xF: RET               (finish warp / kernel)
 module birthday_gpu #(
-    parameter integer NUM_LANES = 4
+    parameter integer NUM_LANES = 4,
+    parameter integer TCM_WORDS = 256 // 1 KiB per-CU TCM / shared scratchpad
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -87,7 +88,8 @@ module birthday_gpu #(
     // Execution state
     logic [31:0] pc_q, block_base_q, instr_q;
     logic [31:0] vreg [0:NUM_LANES-1][0:7];
-    (* ram_style = "block" *) logic [31:0] smem [0:255];
+    // Per-CU 1 KiB Tightly Coupled Memory / shared scratchpad (SLD/SST)
+    (* ram_style = "block" *) logic [31:0] smem [0:TCM_WORDS-1];
     logic [LANE_W-1:0] lane_idx_q;
     logic        mem_is_store_q, mem_is_scatter_q;
 

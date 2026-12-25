@@ -57,7 +57,11 @@ module birthday_soc #(
     logic [31:0] dcache_resp_rdata;
 
     logic is_dev_addr;
+    logic is_tcm_addr;
     logic is_gpu_mmio;
+    logic is_npu_mmio;
+    logic tcm_resp_valid;
+    logic [31:0] tcm_resp_rdata;
     logic dev_resp_valid;
     logic [31:0] dev_resp_rdata;
     logic [63:0] mtime, mtimecmp;
@@ -76,15 +80,31 @@ module birthday_soc #(
 
     assign is_dev_addr        = (dc_req_addr[31:16] == 16'h0200);
     assign is_gpu_mmio        = (dc_req_addr[31:16] == 16'h0300);
+    assign is_tcm_addr        = (dc_req_addr[31:10] == 22'h000400); // 0x0010_0000 .. 0x0010_03FF (1 KiB per-core TCM)
+    assign is_npu_mmio        = (dc_req_addr[31:16] == 16'h0400);
     assign timer_irq          = (mtime >= mtimecmp);
     assign dcache_snoop_valid = (ENABLE_SNOOP != 0) ? snoop_inv_valid : 1'b0;
     assign boost_active_s     = (ENABLE_SNOOP != 0) ? boost_active : 1'b0;
 
-    assign dcache_req_valid = dc_req_valid && !is_dev_addr;
-    assign dc_req_ready = is_dev_addr ? 1'b1 : dcache_req_ready;
-    assign dc_resp_valid = dcache_resp_valid || dev_resp_valid;
-    assign dc_resp_err = dev_resp_valid ? 1'b0 : dcache_resp_err;
-    assign dc_resp_rdata = dev_resp_valid ? dev_resp_rdata : dcache_resp_rdata;
+    assign dcache_req_valid = dc_req_valid && !is_dev_addr && !is_tcm_addr;
+    assign dc_req_ready = (is_dev_addr || is_tcm_addr) ? 1'b1 : dcache_req_ready;
+    assign dc_resp_valid = dcache_resp_valid || dev_resp_valid || tcm_resp_valid;
+    assign dc_resp_err = (dev_resp_valid || tcm_resp_valid) ? 1'b0 : dcache_resp_err;
+    assign dc_resp_rdata = tcm_resp_valid ? tcm_resp_rdata : (dev_resp_valid ? dev_resp_rdata : dcache_resp_rdata);
+
+    // Private 1 KiB per-core Tightly Coupled Memory (0x0010_0000 .. 0x0010_03FF)
+    birthday_tcm #(.WORDS(256)) u_core_tcm (
+        .clk(clk), .rst_n(rst_n),
+        .a_valid(dc_req_valid && is_tcm_addr),
+        .a_write(dc_req_write),
+        .a_addr(dc_req_addr[9:0]),
+        .a_wdata(dc_req_wdata),
+        .a_wstrb(dc_req_wstrb),
+        .a_resp_valid(tcm_resp_valid),
+        .a_rdata(tcm_resp_rdata),
+        .b_valid(1'b0), .b_write(1'b0), .b_addr(10'd0),
+        .b_wdata(32'd0), .b_wstrb(4'd0), .b_rdata_comb()
+    );
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -168,6 +188,9 @@ module birthday_soc #(
         .sfence_vma(), .csr_satp(), .csr_priv_mode(), .csr_mstatus_sum(), .csr_mstatus_mxr(),
         .i_page_fault(1'b0), .d_page_fault(1'b0),
         .irq_timer(irq_timer | timer_irq), .irq_soft(irq_soft), .irq_ext(irq_ext),
+        .dbg_halt_req(1'b0), .dbg_resume_req(1'b0), .dbg_halted(),
+        .dbg_reg_req(1'b0), .dbg_reg_write(1'b0), .dbg_reg_addr(16'd0),
+        .dbg_reg_wdata(32'd0), .dbg_reg_rdata(), .dbg_reg_ready(),
         .pc_debug(pc_debug), .trap(trap)
     );
 
@@ -193,9 +216,9 @@ module birthday_soc #(
         .clk(clk), .rst_n(rst_n),
         .req_valid(dcache_req_valid), .req_ready(dcache_req_ready), .req_write(dc_req_write),
         .req_addr(dc_req_addr), .req_wdata(dc_req_wdata), .req_wstrb(dc_req_wstrb),
-        .req_bypass(dc_req_bypass || is_gpu_mmio), .req_is_lr(dc_req_is_lr),
+        .req_bypass(dc_req_bypass || is_gpu_mmio || is_npu_mmio), .req_is_lr(dc_req_is_lr),
         .req_is_sc(dc_req_is_sc), .req_lock(dc_req_lock),
-        .req_valid2(dc_req_valid2 && !is_dev_addr && (dc_req_addr2[31:16] != 16'h0200) && (dc_req_addr2[31:16] != 16'h0300)),
+        .req_valid2(dc_req_valid2 && !is_dev_addr && (dc_req_addr2[31:16] != 16'h0200) && (dc_req_addr2[31:16] != 16'h0300) && (dc_req_addr2[31:16] != 16'h0400)),
         .req_write2(dc_req_write2), .req_addr2(dc_req_addr2), .req_wdata2(dc_req_wdata2), .req_wstrb2(dc_req_wstrb2),
         .invalidate(1'b0), .snoop_inv_valid(dcache_snoop_valid), .snoop_inv_addr(snoop_inv_addr),
         .resp_valid(dcache_resp_valid), .resp_err(dcache_resp_err), .resp_rdata(dcache_resp_rdata),

@@ -33,6 +33,7 @@ module tb_apu_stress;
         .uart_tx_valid(uart_tx_valid), .uart_tx_data(uart_tx_data),
         .pc_debug(pc_debug), .trap(trap),
         .gpu_busy(gpu_busy), .gpu_done(gpu_done),
+        .npu_busy(), .npu_done(),
         .boost_active(boost_active), .sys_clk(sys_clk),
         .l2_hit_cnt(l2_hit_cnt), .l2_miss_cnt(l2_miss_cnt),
         .l3_hit_cnt(l3_hit_cnt), .l3_miss_cnt(l3_miss_cnt), .l3_wb_cnt(l3_wb_cnt)

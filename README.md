@@ -29,7 +29,7 @@ clock controller**.
 ## Architecture (`speed1` branch)
 
 ### CPU core (`rtl/birthday_core.sv`)
-- **ISA**: RV32I + RV32M + RV32A + Zicsr + Zifencei (`misa = 0x4000_1101`).
+- **ISA**: RV32I + RV32M + RV32A + **`Zba`/`Zbb`/`Zbs`** (`ENABLE_BITMANIP=1`) + Zicsr + Zifencei (`misa = 0x4000_1101`).
   - `FENCE` is a NOP; `FENCE.I` flushes the pipeline, BTB/RAS, and I-cache.
   - Parameterized `HART_ID` returned by `mhartid` (`0xF14`).
 - **Pipeline**: **2-wide in-order superscalar** 5-stage (`IF`, `ID`, `EX`, `MEM`,
@@ -44,9 +44,15 @@ clock controller**.
 - **RV32M (`rtl/birthday_muldiv.sv`)**: **1-cycle** signed 33×33 multiplier for
   `MUL*`; restoring divider with **leading-zero skip** and early exit for
   div-by-zero, signed overflow, and `|a| < |b|`.
-- **CSRs & traps**: Machine-mode CSRs (`mstatus`, `misa`, `mie`, `mtvec`,
+- **CSRs, PMP, triggers & debug**: Machine-mode CSRs (`mstatus`, `misa`, `mie`, `mtvec`,
   `mscratch`, `mepc`, `mcause`, `mtval`, `mip`, `mcycle`/`h`, `minstret`/`h`,
-  `mhartid`). Misaligned accesses trap cleanly.
+  `mhartid`), **16-entry PMP** (`ENABLE_PMP=1`: `pmpcfg0..3`, `pmpaddr0..15`,
+  `OFF`/`TOR`/`NA4`/`NAPOT`, `R`/`W`/`X` + `L` lock bit), **`Sdtrig` hardware
+  triggers** (`ENABLE_TRIG=1`: `tselect`, `tdata1`, `tdata2`, `tinfo`), and
+  **Debug Mode CSRs** (`ENABLE_DEBUG=1`: `dcsr`, `dpc`, `dscratch0`,
+  `dscratch1`) wired to `rtl/birthday_dm.sv` (minimal RISC-V Debug Module 0.13
+  DMI interface with halt/resume, single-step, `ebreak`-to-debug, and abstract
+  GPR/CSR access). Misaligned accesses trap cleanly.
 
 ### Memory & caches (`rtl/direct_mapped_cache.sv`, `rtl/shared_cache.sv`, `rtl/birthday_xbar.sv`)
 - Separate **4 KiB** (1024 × 32-bit) BRAM-inferred direct-mapped L1 I/D caches
@@ -86,11 +92,14 @@ clock controller**.
 | Range | Target | Notes |
 |---|---|---|
 | `0x0000_xxxx` | Unified RAM | Cacheable, posted stores & prefetch enabled |
+| `0x0010_0000`–`03FF` | Per-core TCM | Private **1 KiB TCM** per CPU core (`birthday_tcm`, zero xbar/cache traffic) |
 | `0x0200_4000` / `4004` | `mtimecmp` | 64-bit CLINT-style timer compare (lo/hi) |
 | `0x0200_BFF8` / `BFFC` | `mtime` | 64-bit CLINT-style timer counter (lo/hi) |
 | `0x0200_C000` | `UART_TX` | Write byte pulses `uart_tx_valid`/`uart_tx_data` |
 | `0x0200_C004` | `BOOST_CTRL` | Bit 0 R/W `boost_en`, bit 1 RO `boost_active` |
-| `0x0300_0000`–`0014` | GPU MMIO | `CTRL`, `PC`, `THREADS`, `ARG0`, `ARG1`, `ARG2` (uncached) |
+| `0x0300_0000`–`0014` | GPU MMIO | `CTRL`, `PC`, `THREADS`, `ARG0–2` (per-CU **1 KiB TCM** via `SLD`/`SST`) |
+| `0x0400_0000`–`0034` | NPU MMIO | `CTRL`, `CFG`, `A/B/C/BIAS`, `M/N/K`, `RESULT`, `CYCLES`, `MACS`, cache telemetry |
+| `0x0400_1000`–`13FF` | NPU TCM | Private **1 KiB TCM** inside `birthday_npu` (CPU preload + zero-miss compute) |
 
 ### Standalone expansion modules
 - `rtl/sv32_mmu.sv` — Sv32 2-level page-table walker + 16-entry TLB + `SFENCE.VMA`.
@@ -109,8 +118,13 @@ rtl/
   birthday_soc.sv         Single core + caches + timer + UART + BOOST_CTRL
   birthday_xbar.sv        N-to-1 round-robin xbar + snoop + lock + LR/SC
   birthday_multicore.sv   Quad-core coherent SMP cluster
-  birthday_gpu.sv         4-lane SIMT/SIMD compute GPU core
-  birthday_apu.sv         Unified-memory APU (4-core CPU + L2 + L3/LLC + GPU)
+  birthday_gpu.sv         4/8-lane SIMT/SIMD compute GPU core
+  birthday_npu.sv         INT8/UINT8/INT16/FP16/BF16 edge NPU accelerator
+  birthday_apu.sv         Unified-memory APU (4-core CPU + L2 + L3/LLC + GPU + NPU)
+  birthday_dm.sv          Minimal RISC-V Debug Module 0.13 (DMI)
+  birthday_tcm.sv         Reusable 1 KiB (256x32) Tightly Coupled Memory (CPU/NPU)
+  birthday_rvc_fetch.sv   RV32C halfword-aligning fetch front-end (wraps rvc_fetch_shim)
+  birthday_loop_buf.sv    8-entry (32-byte) standalone loop stream buffer
   birthday_clk_ctrl.sv    Glitch-free base/boost clock mux
   sv32_mmu.sv             Sv32 2-level MMU + 16-entry TLB
   rv32c_expand.sv         RV32C 16->32-bit decompressor
@@ -138,6 +152,8 @@ docs/
 | `tb_rvc_shim.sv` | **PASS** | 5 checks (aligned, high-half, word-straddle, illegal) |
 | `tb_multicore.sv` / `tb_multicore_amo.sv` | **PASS** | 4-core SMP (`377` cycles), `AMOADD=40/40`, `LR`/`SC` spinlock `20/20`, snoop coherency |
 | `tb_multicore_stress.sv` | **PASS** | Randomized 1–4 cycle latency + random backpressure + SVA + `x0 == 0` (`2,504` cycles) |
+| `tb_npu.sv` | **PASS** | 8 tests: INT8 GEMM+bias+ReLU, UINT8 DOT, INT16 DOT, FP16 DOT (`15.0`), BF16 DOT (`2.0`), REQUANT, MAX, LeakyReLU |
+| `tb_apu_npu.sv` | **PASS** | 4-core CPU + L2 + L3/LLC + GPU + NPU INT8 `dp4a` = `30`, UART `"NPU"` |
 | `tb_apu.sv` / `tb_apu_stress.sv` | **PASS** | 4-core + L2 + L3/LLC + GPU (`514` cycles); stress: `AMO=15/15`, `FMA=8/8`, UART `"APU"` |
 | `tb_soc_periph.sv` | **PASS** | Software `BOOST_CTRL` switch (`500 → 875 MHz`) + UART `"OK"` + SVA (`53` cycles) |
 | `tb_clk_ctrl.sv` | **PASS** | Glitch-free `500.00 → 875.66 MHz` (`1.751×`) |

@@ -160,6 +160,11 @@ module tb_linux_soc;
         ram[i] = enc_lui(5'd4, 20'h80000); i++;
         ram[i] = enc_ori(5'd4, 5'd4, 2); i++;
         ram[i] = enc_csrrw(5'd0, 12'h180, 5'd4); i++;
+        // Program PMP entry 0 as NAPOT all-memory RWX (required by OpenSBI/Linux before MRET to S-mode)
+        ram[i] = enc_addi(5'd4, 5'd0, -1); i++;
+        ram[i] = enc_csrrw(5'd0, 12'h3B0, 5'd4); i++;              // pmpaddr0 = 0xFFFF_FFFF
+        ram[i] = enc_addi(5'd4, 5'd0, 32'h1F); i++;
+        ram[i] = enc_csrrw(5'd0, 12'h3A0, 5'd4); i++;              // pmpcfg0  = NAPOT + RWX
         // Set mstatus.MPP = 01 (S-mode = 0x0800), mepc = 0x100, MRET!
         ram[i] = enc_lui(5'd4, 20'h00001); i++;
         ram[i] = enc_addi(5'd4, 5'd4, -2048); i++;                 // exact 0x0000_0800

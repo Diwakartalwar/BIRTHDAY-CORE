@@ -18,7 +18,8 @@ This revision reflects the current `speed1` branch RTL:
 
 | Attribute | Current baseline (`speed1`) |
 |---|---|
-| ISA | RV32IMA + Zicsr + Zifencei (`misa = 0x4000_1101`); RV32IMASU (`0x4014_1101`) when `ENABLE_SUPERVISOR=1` |
+| ISA | RV32IMA + `Zba`/`Zbb`/`Zbs` + Zicsr + Zifencei (`misa = 0x4000_1101`); RV32IMASU (`0x4014_1101`) when `ENABLE_SUPERVISOR=1` |
+| Protection & Debug | **16-entry PMP** (`pmpcfg0..3`, `pmpaddr0..15`, `OFF`/`TOR`/`NA4`/`NAPOT`, `L` lock) + **`Sdtrig`** (`tselect`, `tdata1/2`, `tinfo`) + **`birthday_dm`** (Debug Module 0.13 DMI, `dcsr`/`dpc`/`dscratch0..1`) |
 | XLEN | 32 |
 | Issue | **2-wide in-order superscalar** (ALU+ALU, slot-swap ALU+MEM/BR/JAL/JALR, dual MEM+MEM with zero-cycle replay) |
 | Execution | 5-stage pipeline (`IF`, `ID`, `EX`, `MEM`, `WB`) with 4-entry `ibuf` and **zero-cycle `IF→ID` bypass** |
@@ -43,6 +44,7 @@ This revision reflects the current `speed1` branch RTL:
 | `0x0200_C000` | `UART_TX` |
 | `0x0200_C004` | `BOOST_CTRL` (bit 0 RW `boost_en`, bit 1 RO `boost_active`) |
 | `0x0300_0000`–`0014` | GPU MMIO (`CTRL`, `PC`, `THREADS`, `ARG0–2`, uncached) |
+| `0x0400_0000`–`002C` | NPU MMIO (`birthday_npu`: INT8/UINT8/INT16/FP16/BF16, uncached) |
 
 ### 3.2 `birthday_soc_linux`
 | Address range | Target |
@@ -56,7 +58,8 @@ This revision reflects the current `speed1` branch RTL:
 
 ## 4. Verification summary
 - Directed core suite: **8 / 8 PASS**
-- Official `riscv-tests`: **64 / 67 PASS** (3 optional: `breakpoint`, `pmpaddr`, `ma_data`)
+- Official `riscv-tests`: **67 / 67 PASS** (full `rv32ui`, `rv32um`, `rv32mi` including `ma_data`, `ma_addr`, `pmpaddr`, `breakpoint`, `ma_fetch`)
+- `tb_pmp` / `tb_debug` / `tb_tcm` / `tb_rvc_core` / `tb_bitmanip` / `tb_loop_buf`: **all PASS**
 - `tb_dhrystone`: **PASS (`134,268` cycles, `CPI=0.6663`, `IPC=1.5008`, `~2.119 DMIPS/MHz`)**
 - `tb_linux_soc`: **PASS (`misa=0x40141101`, PLIC claim=2, Sv32 2-level PTW, `scause=13`+`SRET`, `ns16550a` `"LNX"`)**
 - `tb_gpu_gfx`: **PASS (8 lanes, 256 threads 16×16 shader, `SST/SLD/BAR/SEL/ADDI/BNE/STX`)**
